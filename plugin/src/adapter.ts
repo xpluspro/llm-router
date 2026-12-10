@@ -251,9 +251,13 @@ async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext,
         const highlight = highlightForEvent(event);
         if (!highlight) continue;
         context.ui?.setStatus?.(STATUS_KEY, highlight.text);
-        const clear = () => context.ui?.setStatus?.(STATUS_KEY, undefined);
-        if (context.setTimeout) context.setTimeout(clear, duration);
-        else setTimeout(clear, duration);
+        if (event.type === "retry") {
+          const clear = () => context.ui?.setStatus?.(STATUS_KEY, runtime.normalStatus);
+          if (context.setTimeout) context.setTimeout(clear, duration);
+          else setTimeout(clear, duration);
+        } else {
+          runtime.normalStatus = highlight.text;
+        }
       }
     } catch (error) {
       if (controller.signal.aborted) return;
