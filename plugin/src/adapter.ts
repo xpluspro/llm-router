@@ -236,20 +236,22 @@ function providerSignal(input: unknown): AbortSignal | undefined {
 }
 
 async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext, sessionId: string, duration: number, controller: AbortController): Promise<void> {
-  try {
-    for await (const event of runtime.client.events(controller.signal)) {
-      if (!eventBelongsToSession(event, sessionId)) continue;
-      const highlight = highlightForEvent(event);
-      if (!highlight) continue;
-      context.ui?.setStatus?.(STATUS_KEY, highlight.text);
-      const clear = () => context.ui?.setStatus?.(STATUS_KEY, undefined);
-      if (context.setTimeout) context.setTimeout(clear, duration);
-      else setTimeout(clear, duration);
+  while (!controller.signal.aborted) {
+    try {
+      for await (const event of runtime.client.events(controller.signal)) {
+        if (!eventBelongsToSession(event, sessionId)) continue;
+        const highlight = highlightForEvent(event);
+        if (!highlight) continue;
+        context.ui?.setStatus?.(STATUS_KEY, highlight.text);
+        const clear = () => context.ui?.setStatus?.(STATUS_KEY, undefined);
+        if (context.setTimeout) context.setTimeout(clear, duration);
+        else setTimeout(clear, duration);
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (!(error instanceof RouterOfflineError)) context.ui?.notify?.(`LLM router events stopped: ${error instanceof Error ? error.message : String(error)}`, "warning");
     }
-  } catch (error) {
-    if (!(error instanceof RouterOfflineError) && !controller.signal.aborted) {
-      context.ui?.notify?.(`LLM router events stopped: ${error instanceof Error ? error.message : String(error)}`, "warning");
-    }
+    if (!controller.signal.aborted) await delay(1000);
   }
 }
 

@@ -57,6 +57,7 @@ export interface RouterClientOptions {
   apiKey?: string;
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
+  samplingTimeoutMs?: number;
 }
 
 export function normalizeBaseUrl(value = "http://127.0.0.1:8080"): string {
@@ -101,12 +102,14 @@ export class RouterClient {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly timeoutMs: number;
+  readonly samplingTimeoutMs: number;
   private readonly requestFetch: typeof globalThis.fetch;
 
   constructor(options: RouterClientOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? env("LLM_ROUTER_URL") ?? env("LLM_ROUTER_BASE_URL"));
     this.apiKey = options.apiKey ?? env("LLM_ROUTER_API_KEY") ?? "";
     this.timeoutMs = options.timeoutMs ?? 5000;
+    this.samplingTimeoutMs = options.samplingTimeoutMs ?? 120000;
     this.requestFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -116,8 +119,8 @@ export class RouterClient {
     return headers;
   }
 
-  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const timeout = withTimeout(init.signal ?? undefined, this.timeoutMs);
+  async request<T>(path: string, init: RequestInit = {}, timeoutMs = this.timeoutMs): Promise<T> {
+    const timeout = withTimeout(init.signal ?? undefined, timeoutMs);
     try {
       const response = await this.requestFetch(`${this.baseUrl}${path}`, {
         ...init,
@@ -151,7 +154,7 @@ export class RouterClient {
       signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
-    });
+    }, request.action === "fingerprint" || request.action === "calibrate" ? this.samplingTimeoutMs : this.timeoutMs);
   }
 
   fingerprint(model: string, channel: string, session_id?: string, signal?: AbortSignal): Promise<FingerprintResult> {

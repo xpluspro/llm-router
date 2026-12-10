@@ -10,8 +10,20 @@ test("uses the native session manager for router request headers", () => {
   };
   registerRouterExtension(host, { offline: true });
   const headers: { headers?: Record<string, string | null> } = {};
-  handlers.get("before_provider_headers")?.(headers, { sessionManager: { getSessionId: () => "native-session" } });
+  handlers.get("before_provider_headers")?.(headers, { model: { id: "router/gpt-6.2-astra", provider: "llm-router" }, sessionManager: { getSessionId: () => "native-session" } });
   assert.equal(headers.headers?.["X-Session-Id"], "native-session");
+});
+
+test("does not add router headers to unrelated providers", () => {
+  const handlers = new Map<string, HostEventHandler>();
+  const host: HostApi = {
+    on: (name, handler) => handlers.set(name, handler),
+    registerProvider: () => undefined,
+  };
+  registerRouterExtension(host, { offline: true });
+  const headers: { headers?: Record<string, string | null> } = {};
+  handlers.get("before_provider_headers")?.(headers, { model: { id: "gpt-4", provider: "openai" }, sessionManager: { getSessionId: () => "foreign-session" } });
+  assert.equal(headers.headers?.["X-Session-Id"], undefined);
 });
 
 test("normalizes the namespaced model before the gateway request", () => {
