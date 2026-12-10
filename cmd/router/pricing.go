@@ -78,7 +78,7 @@ func (g *gateway) initPricing(configPath string) error {
 }
 
 func mergeProviderPricing(base, override pricing.ProviderPricing) pricing.ProviderPricing {
-	merged := pricing.ProviderPricing{RechargeRate: base.RechargeRate, ModelMultipliers: map[string]float64{}, OutputMultipliers: map[string]float64{}}
+	merged := pricing.ProviderPricing{RechargeRate: base.RechargeRate, RequiresRechargeRate: base.RequiresRechargeRate || override.RequiresRechargeRate, ModelMultipliers: map[string]float64{}, OutputMultipliers: map[string]float64{}, CacheReadMultipliers: map[string]float64{}, CacheWriteMultipliers: map[string]float64{}}
 	if override.RechargeRate != 0 {
 		merged.RechargeRate = override.RechargeRate
 	}
@@ -88,14 +88,27 @@ func mergeProviderPricing(base, override pricing.ProviderPricing) pricing.Provid
 	for k, v := range base.OutputMultipliers {
 		merged.OutputMultipliers[k] = v
 	}
+	for k, v := range base.CacheReadMultipliers {
+		merged.CacheReadMultipliers[k] = v
+	}
+	for k, v := range base.CacheWriteMultipliers {
+		merged.CacheWriteMultipliers[k] = v
+	}
 	for k, v := range override.ModelMultipliers {
 		merged.ModelMultipliers[k] = v
 	}
 	for k, v := range override.OutputMultipliers {
 		merged.OutputMultipliers[k] = v
 	}
+	for k, v := range override.CacheReadMultipliers {
+		merged.CacheReadMultipliers[k] = v
+	}
+	for k, v := range override.CacheWriteMultipliers {
+		merged.CacheWriteMultipliers[k] = v
+	}
 	return merged
 }
+
 
 func effectiveRate(c pricing.Config, model string, p Provider) (pricing.ModelPrice, float64, bool) {
 	r, ok := c.Models[model]
@@ -109,6 +122,9 @@ func effectiveRate(c pricing.Config, model string, p Provider) (pricing.ModelPri
 	recharge := pp.RechargeRate
 	if recharge == 0 {
 		recharge = p.RechargeRate
+	}
+	if recharge == 0 && pp.RequiresRechargeRate {
+		return r, 0, false
 	}
 	if recharge == 0 {
 		recharge = c.USDToCNY
@@ -130,9 +146,21 @@ func effectiveRate(c pricing.Config, model string, p Provider) (pricing.ModelPri
 	if !ok {
 		o = m
 	}
+	cacheRead, ok := pp.CacheReadMultipliers[model]
+	if !ok {
+		cacheRead = m
+	}
+	cacheWrite, ok := pp.CacheWriteMultipliers[model]
+	if !ok {
+		cacheWrite = m
+	}
+	cacheWriteBase := r.CacheWrite
+	if cacheWriteBase == 0 {
+		cacheWriteBase = r.Input
+	}
 	r.Input *= m
-	r.CacheRead *= m
-	r.CacheWrite *= m
+	r.CacheRead *= cacheRead
+	r.CacheWrite = cacheWriteBase * cacheWrite
 	r.Output *= o
 	return r, recharge, true
 }
@@ -250,6 +278,7 @@ func (g *gateway) importPricing(w http.ResponseWriter, r *http.Request) {
 	}
 	mappedM := map[string]float64{}
 	mappedO := map[string]float64{}
+	mappedCache := map[string]float64{}
 	for model, v := range imported.ModelMultipliers {
 		if names := upstreamToLogical[model]; len(names) > 0 {
 			for _, name := range names {
@@ -268,9 +297,31 @@ func (g *gateway) importPricing(w http.ResponseWriter, r *http.Request) {
 			mappedO[model] = v
 		}
 	}
+	mappedWrite := map[string]float64{}
+	for model, v := range imported.CacheReadMultipliers {
+		if names := upstreamToLogical[model]; len(names) > 0 {
+			for _, name := range names {
+				mappedCache[name] = v
+			}
+		} else {
+			mappedCache[model] = v
+		}
+	}
+	for model, v := range imported.CacheWriteMultipliers {
+		if names := upstreamToLogical[model]; len(names) > 0 {
+			for _, name := range names {
+				mappedWrite[name] = v
+			}
+		} else {
+			mappedWrite[model] = v
+		}
+	}
 	imported.ModelMultipliers = mappedM
 	imported.OutputMultipliers = mappedO
+	imported.CacheReadMultipliers = mappedCache
+	imported.CacheWriteMultipliers = mappedWrite
 	baseProvider := pricing.ProviderPricing{RechargeRate: p.RechargeRate, ModelMultipliers: p.ModelMultipliers, OutputMultipliers: p.OutputMultipliers}
+
 	g.pricingMu.Lock()
 	old := mergeProviderPricing(baseProvider, g.pricing.Providers[q.Provider])
 	merged := mergeProviderPricing(old, imported)
@@ -376,6 +427,7 @@ func (g *gateway) persistProviderConfig(name string, p pricing.ProviderPricing) 
 		}
 		setYAMLMap(item, "model_multipliers", p.ModelMultipliers)
 		setYAMLMap(item, "output_multipliers", p.OutputMultipliers)
+		setProviderCacheMultipliers(doc, name, p.CacheReadMultipliers, p.CacheWriteMultipliers, p.RequiresRechargeRate)
 		out, err := yaml.Marshal(&root)
 		if err != nil {
 			return err
@@ -394,6 +446,21 @@ func setYAMLFloat(m *yaml.Node, key string, v float64) {
 	}
 	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: fmt.Sprintf("%g", v)})
 }
+
+func setYAMLBool(m *yaml.Node, key string, value bool) {
+	text := "false"
+	if value {
+		text = "true"
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1].Value = text
+			m.Content[i+1].Tag = "!!bool"
+			return
+		}
+	}
+	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: text})
+}
 func setYAMLMap(m *yaml.Node, key string, vals map[string]float64) {
 	var n *yaml.Node
 	for i := 0; i+1 < len(m.Content); i += 2 {
@@ -409,6 +476,46 @@ func setYAMLMap(m *yaml.Node, key string, vals map[string]float64) {
 	for k, v := range vals {
 		setYAMLFloat(n, k, v)
 	}
+}
+
+
+	func setProviderCacheMultipliers(doc *yaml.Node, name string, read, write map[string]float64, requiresRate bool) {
+	var section *yaml.Node
+	for i := 0; i+1 < len(doc.Content); i += 2 {
+		if doc.Content[i].Value == "pricing" {
+			section = doc.Content[i+1]
+			break
+		}
+	}
+	if section == nil {
+		section = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		doc.Content = append(doc.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "pricing"}, section)
+	}
+	var providers *yaml.Node
+	for i := 0; i+1 < len(section.Content); i += 2 {
+		if section.Content[i].Value == "providers" {
+			providers = section.Content[i+1]
+			break
+		}
+	}
+	if providers == nil {
+		providers = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		section.Content = append(section.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "providers"}, providers)
+	}
+	var provider *yaml.Node
+	for i := 0; i+1 < len(providers.Content); i += 2 {
+		if providers.Content[i].Value == name {
+			provider = providers.Content[i+1]
+			break
+		}
+	}
+	if provider == nil {
+		provider = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		providers.Content = append(providers.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, provider)
+	}
+	setYAMLMap(provider, "cache_read_multipliers", read)
+	setYAMLMap(provider, "cache_write_multipliers", write)
+	setYAMLBool(provider, "requires_recharge_rate", requiresRate)
 }
 func atomicConfigWrite(path string, b []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".pricing-config-*.tmp")

@@ -210,16 +210,34 @@ func (s *Sample) readBilledUsage(u map[string]any) {
 		case "output_tokens", "completion_tokens":
 			s.billed.output = n
 			s.billed.hasOutput = true
-		case "cache_read_input_tokens", "cached_tokens", "prompt_cached_tokens":
+		case "cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cached_tokens":
 			s.billed.cached = n
-		case "cache_creation_input_tokens":
+			s.CacheReadTokens = n
+			s.HasCache = true
+			s.CacheHit = n > 0
+		case "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens":
 			s.billed.created = n
+			s.CacheCreationTokens = n
+			s.HasCache = true
 		}
 	}
 	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
 		if d, ok := u[key].(map[string]any); ok {
 			if n, ok := number(d["cached_tokens"]); ok && n >= 0 {
 				s.billed.cached = n
+				s.CacheReadTokens = n
+				s.HasCache = true
+				s.CacheHit = n > 0
+			}
+			if n, ok := number(d["cache_creation_input_tokens"]); ok && n >= 0 {
+				s.billed.created = n
+				s.CacheCreationTokens = n
+				s.HasCache = true
+			}
+			if n, ok := number(d["cache_write_tokens"]); ok && n >= 0 {
+				s.billed.created = n
+				s.CacheCreationTokens = n
+				s.HasCache = true
 			}
 		}
 	}

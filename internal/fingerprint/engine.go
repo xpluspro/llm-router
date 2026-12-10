@@ -62,6 +62,9 @@ func (c Config) Validate() error {
 	if c.Concurrency < 0 || c.MaxConcurrent < 0 || c.TimeoutSec < 0 {
 		return errors.New("concurrency and timeout settings must not be negative")
 	}
+	if c.AnomalyTokenizerDelta < 0 || c.TokenizerDeltaTolerance < 0 {
+		return errors.New("tokenizer delta tolerances must not be negative")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.OnDegraded)) {
 	case "", "quarantine", "demote", "warn_only":
 	default:
@@ -236,6 +239,12 @@ func (e *Engine) Run(ctx context.Context, model string, calibrate bool, sample f
 			defer wg.Done()
 			for item := range jobs {
 				t, out, err := sample(ctx, item.prompt)
+				if err == nil && t <= 0 {
+					err = errors.New("sample returned invalid prompt token count")
+				}
+				if err == nil && !item.tokenizer && strings.TrimSpace(out) == "" {
+					err = errors.New("distribution sample returned empty output")
+				}
 				if err != nil {
 					select {
 					case errs <- err:
@@ -309,6 +318,9 @@ func (e *Engine) Run(ctx context.Context, model string, calibrate bool, sample f
 	if !tokenizerConsistent(tokenizer) {
 		r.Status = "Degraded"
 		r.FailReason = "tokenizer probe returned inconsistent prompt token counts"
+		if calibrate {
+			return r, errors.New(r.FailReason)
+		}
 		return r, nil
 	}
 	if calibrate {
@@ -329,21 +341,16 @@ func (e *Engine) Run(ctx context.Context, model string, calibrate bool, sample f
 		r.FailReason = "no baseline for model"
 		return r, nil
 	}
-	r.BaselinePromptTokens = b.ExpectedPromptTokens
-	if r.BaselinePromptTokens == 0 {
-		r.BaselinePromptTokens = int(math.Round(b.PromptTokens))
+	if !validBaseline(b) {
+		r.FailReason = "invalid baseline for model"
+		return r, nil
 	}
+	r.BaselinePromptTokens = baselinePromptTokens(b)
 	r.BaselineDistribution = cloneMap(b.Distribution)
 	r.TokenizerDelta = r.PromptTokens - r.BaselinePromptTokens
 	r.JSDivergence = JensenShannonDivergence(r.Distribution, r.BaselineDistribution)
 	tol := e.tokenizerTolerance()
-	if !tokenizerConsistent(tokenizer) {
-		r.Status = "Degraded"
-		r.FailReason = "tokenizer probe returned inconsistent prompt token counts"
-	} else if r.TokenizerDelta > 0 && r.TokenizerDelta != tol {
-		r.Status = "Injected"
-		r.FailReason = fmt.Sprintf("tokenizer prompt token delta %d", r.TokenizerDelta)
-	} else if r.JSDivergence > e.cfg.JSThreshold {
+	if r.JSDivergence > e.cfg.JSThreshold {
 		r.Status = "Degraded"
 		r.FailReason = fmt.Sprintf("JSD %.6f exceeds %.6f", r.JSDivergence, e.cfg.JSThreshold)
 	} else if absInt(r.TokenizerDelta) > tol {
@@ -354,7 +361,40 @@ func (e *Engine) Run(ctx context.Context, model string, calibrate bool, sample f
 	}
 	return r, nil
 }
+func baselinePromptTokens(b baseline) int {
+	if b.ExpectedPromptTokens > 0 {
+		return b.ExpectedPromptTokens
+	}
+	return int(math.Round(b.PromptTokens))
+}
+
+func validBaseline(b baseline) bool {
+	if b.ExpectedPromptTokens < 0 || math.IsNaN(b.PromptTokens) || math.IsInf(b.PromptTokens, 0) {
+		return false
+	}
+	if b.ExpectedPromptTokens == 0 {
+		maxInt := float64(int(^uint(0) >> 1))
+		if b.PromptTokens <= 0 || b.PromptTokens >= maxInt {
+			return false
+		}
+	}
+	if baselinePromptTokens(b) <= 0 || len(b.Distribution) == 0 {
+		return false
+	}
+	var total float64
+	for _, p := range b.Distribution {
+		if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+			return false
+		}
+		total += p
+	}
+	return math.Abs(total-1) <= 1e-9
+}
+
 func tokenizerConsistent(v []int) bool {
+	if len(v) == 0 {
+		return false
+	}
 	for _, n := range v {
 		if n != v[0] {
 			return false

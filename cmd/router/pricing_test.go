@@ -143,3 +143,59 @@ func TestPricingBillsProtocolCacheUsageAndUnknownRates(t *testing.T) {
 		t.Fatal("missing usage produced a cost")
 	}
 }
+
+func TestPricingUsesImportedCCTQTierCacheRate(t *testing.T) {
+	c := pricing.Normalize(pricing.Config{
+		Models: map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4, CacheRead: .005}},
+		Providers: map[string]pricing.ProviderPricing{"cctq": {
+			RechargeRate: .2,
+			ModelMultipliers: map[string]float64{"m": 160},
+			OutputMultipliers: map[string]float64{"m": 100},
+			CacheReadMultipliers: map[string]float64{"m": 80},
+		}},
+	})
+	g := &gateway{pricingState: pricingState{pricing: c}}
+	var s observation.Sample
+	s.Add([]byte(`{"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":50}}}`))
+	cost := g.estimate("m", Provider{Name: "cctq", Protocol: "openai"}, s)
+	if cost == nil || math.Abs(*cost-.000244) > 1e-12 {
+		t.Fatalf("tiered CCTQ estimate: %v", cost)
+	}
+}
+
+func TestPricingUsesImportedCCTQTierCacheWriteRate(t *testing.T) {
+	c := pricing.Normalize(pricing.Config{
+		Models: map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4, CacheRead: .005}},
+		Providers: map[string]pricing.ProviderPricing{"cctq": {
+			RechargeRate: .2,
+			ModelMultipliers: map[string]float64{"m": 160},
+			OutputMultipliers: map[string]float64{"m": 100},
+			CacheReadMultipliers: map[string]float64{"m": 80},
+			CacheWriteMultipliers: map[string]float64{"m": 200},
+		}},
+	})
+	g := &gateway{pricingState: pricingState{pricing: c}}
+	var s observation.Sample
+	s.Add([]byte(`{"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":10}}`))
+	cost := g.estimate("m", Provider{Name: "cctq", Protocol: "anthropic"}, s)
+	if cost == nil || math.Abs(*cost-.000344) > 1e-12 {
+		t.Fatalf("tiered CCTQ cache creation estimate: %v", cost)
+	}
+}
+
+func TestPricingDoesNotGuessTieredAccountRecharge(t *testing.T) {
+	g := &gateway{pricingState: pricingState{pricing: pricing.Normalize(pricing.Config{
+		USDToCNY: 7.2,
+		Models: map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4}},
+		Providers: map[string]pricing.ProviderPricing{"cctq": {
+			RequiresRechargeRate: true,
+			ModelMultipliers: map[string]float64{"m": 160},
+			OutputMultipliers: map[string]float64{"m": 100},
+		}},
+	})}}
+	var s observation.Sample
+	s.Add([]byte(`{"usage":{"prompt_tokens":100,"completion_tokens":20}}`))
+	if g.quote("m", Provider{Name: "cctq"}) != nil || g.estimate("m", Provider{Name: "cctq", Protocol: "openai"}, s) != nil {
+		t.Fatal("tiered CCTQ pricing borrowed the shared exchange rate")
+	}
+}

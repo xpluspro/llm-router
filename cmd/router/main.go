@@ -814,7 +814,7 @@ func copyRequestHeaders(dst, src http.Header) {
 		if strings.EqualFold(k, "X-Router-Strategy") {
 			continue
 		}
-		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Connection") {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "User-Agent") {
 			continue
 		}
 		dst[k] = append([]string(nil), v...)

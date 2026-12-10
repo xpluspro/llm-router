@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var tierRate = regexp.MustCompile(`\b(cr|cc|p|c)\b\s*\*\s*([0-9]+(?:\.[0-9]+)?)`)
+
 
 // ModelPrice is expressed in USD per one million tokens.
 type ModelPrice struct {
@@ -22,9 +26,12 @@ type Rate = ModelPrice
 
 // ProviderPricing contains the provider-specific recharge and model ratios.
 type ProviderPricing struct {
-	RechargeRate      float64            `yaml:"recharge_rate,omitempty" json:"recharge_rate,omitempty"`
-	ModelMultipliers  map[string]float64 `yaml:"model_multipliers,omitempty" json:"model_multipliers,omitempty"`
-	OutputMultipliers map[string]float64 `yaml:"output_multipliers,omitempty" json:"output_multipliers,omitempty"`
+	RechargeRate          float64            `yaml:"recharge_rate,omitempty" json:"recharge_rate,omitempty"`
+	RequiresRechargeRate  bool               `yaml:"requires_recharge_rate,omitempty" json:"requires_recharge_rate,omitempty"`
+	ModelMultipliers      map[string]float64 `yaml:"model_multipliers,omitempty" json:"model_multipliers,omitempty"`
+	OutputMultipliers     map[string]float64 `yaml:"output_multipliers,omitempty" json:"output_multipliers,omitempty"`
+	CacheReadMultipliers  map[string]float64 `yaml:"cache_read_multipliers,omitempty" json:"cache_read_multipliers,omitempty"`
+	CacheWriteMultipliers map[string]float64 `yaml:"cache_write_multipliers,omitempty" json:"cache_write_multipliers,omitempty"`
 }
 
 // Config is the pricing section in the router configuration. BaseFile points
@@ -40,11 +47,15 @@ type Config struct {
 
 // Change describes a provider ratio changed by an import.
 type Change struct {
-	Model        string   `json:"model"`
-	Before       *float64 `json:"before,omitempty"`
-	After        float64  `json:"after"`
-	OutputBefore *float64 `json:"output_before,omitempty"`
-	OutputAfter  float64  `json:"output_after"`
+	Model            string   `json:"model"`
+	Before           *float64 `json:"before,omitempty"`
+	After            float64  `json:"after"`
+	OutputBefore     *float64 `json:"output_before,omitempty"`
+	OutputAfter      float64  `json:"output_after"`
+	CacheReadBefore  *float64 `json:"cache_read_before,omitempty"`
+	CacheReadAfter   float64  `json:"cache_read_after,omitempty"`
+	CacheWriteBefore *float64 `json:"cache_write_before,omitempty"`
+	CacheWriteAfter  float64  `json:"cache_write_after,omitempty"`
 }
 
 func copyF(in map[string]float64) map[string]float64 {
@@ -77,7 +88,7 @@ func Normalize(c Config) Config {
 		out.Models[name] = r
 	}
 	for k, v := range c.Providers {
-		out.Providers[k] = ProviderPricing{RechargeRate: v.RechargeRate, ModelMultipliers: copyF(v.ModelMultipliers), OutputMultipliers: copyF(v.OutputMultipliers)}
+		out.Providers[k] = ProviderPricing{RechargeRate: v.RechargeRate, RequiresRechargeRate: v.RequiresRechargeRate, ModelMultipliers: copyF(v.ModelMultipliers), OutputMultipliers: copyF(v.OutputMultipliers), CacheReadMultipliers: copyF(v.CacheReadMultipliers), CacheWriteMultipliers: copyF(v.CacheWriteMultipliers)}
 	}
 	if out.InputWeight == 0 && out.OutputWeight == 0 {
 		out.InputWeight = .75
@@ -117,26 +128,61 @@ func (c Config) Validate() error {
 				return fmt.Errorf("invalid output multiplier %s/%s", provider, model)
 			}
 		}
+		for model, m := range p.CacheReadMultipliers {
+			if m < 0 || !finite(m) {
+				return fmt.Errorf("invalid cache read multiplier %s/%s", provider, model)
+			}
+		}
+		for model, m := range p.CacheWriteMultipliers {
+			if m < 0 || !finite(m) {
+				return fmt.Errorf("invalid cache write multiplier %s/%s", provider, model)
+			}
+		}
 	}
 	return nil
 }
 func finite(v float64) bool { return v >= 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
 
-// Decode imports normalized rows as well as One API/New API model_ratio rows.
-// One API ratios are USD2/M: model_ratio*2 is USD/M input, and completion_ratio
-// is applied to output. Quota, group, and unrelated rate rows are ignored.
+// Decode imports normalized rows, One API ratios, and CCTQ tiered_expr rows.
+// One API model_ratio is USD2/M. CCTQ tiered_expr rates are already USD/M;
+// its model_ratio is a quota ratio and must not be converted to dollars.
 func Decode(raw []byte, base map[string]ModelPrice) (ProviderPricing, []Change, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return ProviderPricing{}, nil, fmt.Errorf("pricing JSON: %w", err)
 	}
-	imported := ProviderPricing{ModelMultipliers: map[string]float64{}, OutputMultipliers: map[string]float64{}}
+	imported := ProviderPricing{ModelMultipliers: map[string]float64{}, OutputMultipliers: map[string]float64{}, CacheReadMultipliers: map[string]float64{}, CacheWriteMultipliers: map[string]float64{}}
 	ratios := map[string]ratio{}
+
 	walk(root, "", ratios)
 	changes := make([]Change, 0, len(ratios))
 	for model, v := range ratios {
 		b, ok := base[model]
 		if !ok || b.Input <= 0 {
+			continue
+		}
+		if v.HasRates {
+			if v.Input < 0 || v.Output < 0 || v.CacheRead < 0 || v.CacheWrite < 0 || !finite(v.Input) || !finite(v.Output) || !finite(v.CacheRead) || !finite(v.CacheWrite) {
+				return ProviderPricing{}, nil, fmt.Errorf("invalid tiered pricing for model %q", model)
+			}
+			if b.Output <= 0 {
+				continue
+			}
+			in, out := v.Input/b.Input, v.Output/b.Output
+			imported.ModelMultipliers[model] = in
+			imported.OutputMultipliers[model] = out
+			if b.CacheRead > 0 {
+				imported.CacheReadMultipliers[model] = v.CacheRead / b.CacheRead
+			}
+			writeBase := b.CacheWrite
+			if writeBase == 0 {
+				writeBase = b.Input
+			}
+			if writeBase > 0 {
+				imported.CacheWriteMultipliers[model] = v.CacheWrite / writeBase
+			}
+			changes = append(changes, Change{Model: model, After: in, OutputAfter: out, CacheReadAfter: imported.CacheReadMultipliers[model], CacheWriteAfter: imported.CacheWriteMultipliers[model]})
+			imported.RequiresRechargeRate = true
 			continue
 		}
 		if !finite(v.Model) || v.HasCompletion && !finite(v.Completion) {
@@ -165,9 +211,12 @@ func Decode(raw []byte, base map[string]ModelPrice) (ProviderPricing, []Change, 
 }
 
 type ratio struct {
-	Model, Completion, Scale float64
-	HasCompletion            bool
+	Model, Completion, Scale             float64
+	HasCompletion                         bool
+	Input, Output, CacheRead, CacheWrite float64
+	HasRates, HasCacheRead, HasCacheWrite bool
 }
+
 
 func walk(v any, inherited string, out map[string]ratio) {
 	switch x := v.(type) {
@@ -206,6 +255,14 @@ func walk(v any, inherited string, out map[string]ratio) {
 			}
 		}
 		if model != "" {
+			if mode, _ := x["billing_mode"].(string); mode == "tiered_expr" {
+				expr, _ := x["billing_expr"].(string)
+				r, ok := tieredBaseRates(expr)
+				if ok {
+					out[model] = r
+				}
+				return
+			}
 			if m, ok := num(x, "model_ratio", "modelRatio"); ok {
 				r := ratio{Model: m, Scale: 2}
 				if c, yes := num(x, "completion_ratio", "completionRatio"); yes {
@@ -234,6 +291,40 @@ func walk(v any, inherited string, out map[string]ratio) {
 			walk(z, child, out)
 		}
 	}
+}
+
+func tieredBaseRates(expr string) (ratio, bool) {
+	base := strings.Index(expr, `tier("base",`)
+	if base < 0 {
+		return ratio{}, false
+	}
+	expr = expr[base:]
+	if end := strings.IndexByte(expr, ')'); end >= 0 {
+		expr = expr[:end]
+	}
+	r := ratio{HasRates: true}
+	for _, match := range tierRate.FindAllStringSubmatch(expr, -1) {
+		v, err := strconv.ParseFloat(match[2], 64)
+		if err != nil {
+			return ratio{}, false
+		}
+		switch match[1] {
+		case "p":
+			r.Input = v
+		case "c":
+			r.Output = v
+		case "cr":
+			r.CacheRead = v
+			r.HasCacheRead = true
+		case "cc":
+			r.CacheWrite = v
+			r.HasCacheWrite = true
+		}
+	}
+	if strings.Contains(expr, "cr") && !r.HasCacheRead || strings.Contains(expr, "cc") && !r.HasCacheWrite {
+		return ratio{}, false
+	}
+	return r, r.Input > 0 && r.Output > 0
 }
 func price(x map[string]any) (float64, bool) {
 	for _, k := range []string{"input", "input_price", "input_cost_per_million", "prompt", "prompt_price"} {
@@ -281,13 +372,23 @@ func Changes(before, after ProviderPricing) []Change {
 		ov, ok := before.ModelMultipliers[m]
 		oo := after.OutputMultipliers[m]
 		ob := before.OutputMultipliers[m]
-		if !ok || ov != v || ob != oo {
-			ch := Change{Model: m, After: v, OutputAfter: oo}
+		cacheAfter := after.CacheReadMultipliers[m]
+		cacheBefore := before.CacheReadMultipliers[m]
+		cacheWriteAfter := after.CacheWriteMultipliers[m]
+		cacheWriteBefore := before.CacheWriteMultipliers[m]
+		if !ok || ov != v || ob != oo || cacheBefore != cacheAfter || cacheWriteBefore != cacheWriteAfter {
+			ch := Change{Model: m, After: v, OutputAfter: oo, CacheReadAfter: cacheAfter, CacheWriteAfter: cacheWriteAfter}
 			if ok {
 				ch.Before = &ov
 			}
 			if _, ok := before.OutputMultipliers[m]; ok {
 				ch.OutputBefore = &ob
+			}
+			if _, ok := before.CacheReadMultipliers[m]; ok {
+				ch.CacheReadBefore = &cacheBefore
+			}
+			if _, ok := before.CacheWriteMultipliers[m]; ok {
+				ch.CacheWriteBefore = &cacheWriteBefore
 			}
 			out = append(out, ch)
 		}

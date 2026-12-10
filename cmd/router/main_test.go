@@ -22,6 +22,25 @@ func testGateway(t *testing.T, providers ...Provider) *gateway {
 	cfg.defaults()
 	return &gateway{cfg: cfg, client: &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: time.Second}}, states: map[string]*stats{}, sticky: map[string]stickyItem{}, logs: make([]record, 100)}
 }
+func TestProxyDoesNotForwardClientUserAgentToProvider(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.UserAgent(); got != "Go-http-client/1.1" {
+			t.Errorf("upstream User-Agent=%q, want Go HTTP client's default", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+	g := testGateway(t, Provider{Name: "up", Protocol: "openai", BaseURL: upstream.URL, Models: map[string]string{"m": "m"}})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":false,"messages":[]}`))
+	req.Header.Set("User-Agent", "Python-urllib/3.11")
+	rec := httptest.NewRecorder()
+	g.proxy(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
 
 func TestStreamingFalse200FailsOverBeforeWritingHeaders(t *testing.T) {
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

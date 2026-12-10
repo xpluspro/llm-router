@@ -45,3 +45,21 @@ func TestDecodeRatioMapsSkipsPerCallAndRejectsInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeCCTQTieredExprUsesRatesInsteadOfQuotaRatio(t *testing.T) {
+	base := map[string]ModelPrice{"gpt-5-nano": {Input: .05, Output: .4, CacheRead: .005}}
+	raw := `{"data":[{"model_name":"gpt-6.2-astra","model_ratio":37.5,"completion_ratio":2,"quota_type":0,"billing_mode":"tiered_expr","billing_expr":"len < 272000 ? tier(\"base\", p * 8 + c * 40 + cr * 0.4 + cc * 10) : tier(\"long\", p * 16 + c * 60 + cr * 0.8 + cc * 20)"}]}`
+	got, changes, err := Decode([]byte(raw), map[string]ModelPrice{"gpt-6.2-astra": base["gpt-5-nano"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.RequiresRechargeRate {
+		t.Fatal("tiered billing did not require a provider account factor")
+	}
+	if got.ModelMultipliers["gpt-6.2-astra"] != 160 || got.OutputMultipliers["gpt-6.2-astra"] != 100 || got.CacheReadMultipliers["gpt-6.2-astra"] != 80 || got.CacheWriteMultipliers["gpt-6.2-astra"] != 200 {
+		t.Fatalf("tiered rates were not converted from the billing expression: %#v", got)
+	}
+	if len(changes) != 1 || changes[0].After != 160 || changes[0].OutputAfter != 100 || changes[0].CacheWriteAfter != 200 {
+		t.Fatalf("tiered changes: %#v", changes)
+	}
+}

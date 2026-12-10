@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"llm-router/internal/fingerprint"
 	"net/http"
@@ -73,5 +74,47 @@ func TestCalibrationPolicyAndSessionPin(t *testing.T) {
 	g.cfg.Fingerprint.OnDegraded = "quarantine"
 	if cs := candidates("s"); len(cs) != 2 {
 		t.Fatal(cs)
+	}
+}
+
+func TestFailedCalibrationPreservesFingerprintState(t *testing.T) {
+	text := "7"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"usage": map[string]int{"prompt_tokens": 19}, "choices": []any{map[string]any{"message": map[string]string{"content": text}}}})
+	}))
+	defer server.Close()
+	p := Provider{Name: "channel", BaseURL: server.URL, Protocol: "openai", Models: map[string]string{"m": "up"}}
+	g := testGateway(t, p)
+	cfg := fingerprint.Defaults()
+	cfg.BaselineFile = filepath.Join(t.TempDir(), "baselines.yaml")
+	cfg.TokenizerRepeats = 1
+	cfg.DistSampleCount = 1
+	g.cfg.Fingerprint = cfg
+	var err error
+	g.engine, err = fingerprint.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.runCheck(context.Background(), "m", p, true); err != nil {
+		t.Fatal(err)
+	}
+	s := g.state("m", p.Name)
+	text = ""
+	for _, previous := range []string{"Verified", "Degraded"} {
+		s.mu.Lock()
+		s.Fingerprint.Status = previous
+		s.mu.Unlock()
+		if _, err := g.runCheck(context.Background(), "m", p, true); err == nil {
+			t.Fatal("empty calibration unexpectedly succeeded")
+		}
+		s.mu.Lock()
+		status := s.Fingerprint.Status
+		s.mu.Unlock()
+		if status != previous {
+			t.Fatalf("failed calibration changed status from %q to %q", previous, status)
+		}
+	}
+	if tokens, _, ok := g.engine.Baseline("m"); !ok || tokens != 19 {
+		t.Fatalf("failed calibration changed baseline: tokens=%v ok=%v", tokens, ok)
 	}
 }
