@@ -25,3 +25,14 @@ providers:
     priority: 5
     models:
       gpt-6.2-astra: "gpt-6.2-astra"
+
+fingerprint:
+  enabled: true
+  baseline_file: ./baselines.yaml
+  interval_min: 180
+  only_when_active: true
+  on_degraded: quarantine
+  anomaly_ttft_drop_ratio: 0.5
+  tokenizer_repeats: 3
+  dist_sample_count: 20
+  js_threshold: 0.20

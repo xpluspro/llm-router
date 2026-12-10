@@ -21,13 +21,17 @@ import (
 	"sync"
 	"time"
 
+	"llm-router/internal/admin"
+	"llm-router/internal/fingerprint"
+	"llm-router/internal/observation"
 	routerui "llm-router/ui"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	Server struct {
+	Fingerprint fingerprint.Config `yaml:"fingerprint"`
+	Server      struct {
 		Listen string `yaml:"listen"`
 		APIKey string `yaml:"api_key"`
 	} `yaml:"server"`
@@ -48,6 +52,7 @@ type Config struct {
 type Provider struct {
 	Name              string                   `yaml:"name"`
 	Protocol          string                   `yaml:"protocol"`
+	FingerprintAPI    string                   `yaml:"fingerprint_api"`
 	BaseURL           string                   `yaml:"base_url"`
 	APIKey            string                   `yaml:"api_key"`
 	Priority          int                      `yaml:"priority"`
@@ -61,6 +66,10 @@ type ModelOverride struct {
 	StreamIdleTimeout *int `yaml:"stream_idle_timeout_sec"`
 }
 type stats struct {
+	Fingerprint   fingerprint.Result
+	Observation   observation.Tracker
+	Checking      bool
+	NextCheck     time.Time
 	mu            sync.Mutex
 	State         string    `json:"state"`
 	Disabled      bool      `json:"disabled"`
@@ -74,6 +83,7 @@ type stats struct {
 	ProbeInFlight bool      `json:"-"`
 }
 type entry struct {
+	fingerprint.Result
 	Model    string  `json:"model"`
 	Channel  string  `json:"channel"`
 	State    string  `json:"state"`
@@ -97,14 +107,18 @@ type record struct {
 	Error    string    `json:"error,omitempty"`
 }
 type gateway struct {
-	cfg    Config
-	client *http.Client
-	mu     sync.Mutex
-	states map[string]*stats
-	sticky map[string]stickyItem
-	logs   []record
-	index  int
-	ui     []byte
+	engine      *fingerprint.Engine
+	events      admin.Broker
+	pins        map[string]string
+	lastTraffic time.Time
+	cfg         Config
+	client      *http.Client
+	mu          sync.Mutex
+	states      map[string]*stats
+	sticky      map[string]stickyItem
+	logs        []record
+	index       int
+	ui          []byte
 }
 
 func (g *gateway) state(model, channel string) *stats {
@@ -112,7 +126,7 @@ func (g *gateway) state(model, channel string) *stats {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.states[key] == nil {
-		g.states[key] = &stats{State: "closed"}
+		g.states[key] = &stats{State: "closed", Fingerprint: fingerprint.Result{Status: "Unknown"}}
 	}
 	return g.states[key]
 }
@@ -135,6 +149,7 @@ func main() {
 		log.Fatal(err)
 	}
 	var cfg Config
+	cfg.Fingerprint = fingerprint.Defaults()
 	cfg.Routing.Retries = 2
 	if err = yaml.Unmarshal(b, &cfg); err != nil {
 		log.Fatal(err)
@@ -152,6 +167,16 @@ func main() {
 		log.Fatal(err)
 	}
 	g := &gateway{cfg: cfg, client: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 64, IdleConnTimeout: 90 * time.Second}}, states: map[string]*stats{}, sticky: map[string]stickyItem{}, logs: make([]record, 100), ui: ui}
+	if cfg.Fingerprint.Enabled {
+		if !filepath.IsAbs(cfg.Fingerprint.BaselineFile) {
+			cfg.Fingerprint.BaselineFile = filepath.Join(filepath.Dir(*configPath), cfg.Fingerprint.BaselineFile)
+		}
+		g.engine, err = fingerprint.Open(cfg.Fingerprint)
+		if err != nil {
+			log.Fatal(err)
+		}
+		go g.fingerprintLoop()
+	}
 	go g.probeLoop()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", g.models)
@@ -160,6 +185,11 @@ func main() {
 	mux.HandleFunc("/v1/messages", g.proxy)
 	mux.HandleFunc("/api/status", g.status)
 	mux.HandleFunc("/api/logs", g.getLogs)
+	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
+		if g.authorized(w, r) {
+			g.events.ServeHTTP(w, r)
+		}
+	})
 	mux.HandleFunc("/api/channel/action", g.action)
 	mux.HandleFunc("/ui", g.serveUI)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
@@ -193,6 +223,11 @@ func (c *Config) defaults() {
 	}
 }
 func (c Config) validate() error {
+	if c.Fingerprint.Enabled {
+		if err := c.Fingerprint.Validate(); err != nil {
+			return err
+		}
+	}
 	if len(c.Providers) == 0 {
 		return errors.New("at least one provider is required")
 	}
@@ -308,26 +343,38 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	session := sessionKey(r, body, req)
+	g.mu.Lock()
+	g.lastTraffic = start
+	g.mu.Unlock()
 	candidates := g.candidates(req.Model, session, r.URL.Path)
 	trace := []string{}
 	retried := 0
 	var final *result
-	for i := 0; i < len(candidates) && i <= g.cfg.Routing.Retries; i++ {
-		p := candidates[i]
-		if i > 0 {
+	previous, failure := "", ""
+	for _, p := range candidates {
+		if !g.reserve(req.Model, p.Name) {
+			continue
+		}
+		if previous != "" {
 			retried++
+			g.events.Publish(map[string]any{"type": "retry", "model": req.Model, "channel": p.Name, "from": previous, "reason": failure, "session_id": r.Header.Get("X-Session-Id")})
 		}
 		out := g.call(r.Context(), w, r, p, req.Model, body, req.Stream)
 		trace = append(trace, p.Name+"("+out.reason+")")
 		g.finish(req.Model, p.Name, out.ok, out.status, out.ttft, out.tps)
+		if r.Context().Err() == nil && out.ok {
+			g.observe(req.Model, p, r.Header.Get("X-Session-Id"), out)
+		}
+		previous, failure = p.Name, out.reason
 		if out.ok || out.committed {
 			final = out
 			if out.ok {
 				g.bind(session, req.Model, p.Name)
+				g.publishRoute(req.Model, p.Name, r.Header.Get("X-Session-Id"), out)
 			}
 			break
 		}
-		if r.Context().Err() != nil {
+		if r.Context().Err() != nil || retried >= g.cfg.Routing.Retries {
 			break
 		}
 	}
@@ -353,6 +400,7 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 }
 
 type result struct {
+	sample          observation.Sample
 	ok              bool
 	committed       bool
 	status          int
@@ -361,8 +409,15 @@ type result struct {
 }
 
 func (g *gateway) candidates(model, session, requestPath string) []Provider {
+	g.mu.Lock()
+	pin := g.pins[session+"\x00"+model]
+	g.mu.Unlock()
+	demoted := map[string]bool{}
 	var list []Provider
 	for _, p := range g.cfg.Providers {
+		if pin != "" && pin != p.Name {
+			continue
+		}
 		if requestPath == "/v1/responses" && p.Protocol != "openai" {
 			continue
 		}
@@ -381,8 +436,11 @@ func (g *gateway) candidates(model, session, requestPath string) []Provider {
 			s.State = "half-open"
 		}
 		available := !s.Disabled && s.State != "open" && (!s.ProbeInFlight || s.State != "half-open")
-		if available && s.State == "half-open" {
-			s.ProbeInFlight = true
+		if suspect(s.Fingerprint.Status) {
+			if g.cfg.Fingerprint.OnDegraded == "quarantine" {
+				available = false
+			}
+			demoted[p.Name] = g.cfg.Fingerprint.OnDegraded == "demote"
 		}
 		low := s.TPS > 0 && s.TPS < g.cfg.Routing.MinTPS
 		s.mu.Unlock()
@@ -417,6 +475,7 @@ func (g *gateway) candidates(model, session, requestPath string) []Provider {
 			}
 		}
 	}
+	sort.SliceStable(list, func(i, j int) bool { return !demoted[list[i].Name] && demoted[list[j].Name] })
 	return list
 }
 func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *http.Request, p Provider, logical string, body []byte, stream bool) *result {
@@ -435,7 +494,7 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
 		path = strings.TrimPrefix(path, "/v1")
 	}
-	isResponses := path == "/responses"
+	isResponses := original.URL.Path == "/v1/responses"
 	ttftTimeout, idleTimeout := g.timeouts(p, logical)
 	ctx, cancel := context.WithCancel(parent)
 	if !stream {
@@ -504,6 +563,9 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			out.reason = "upstream error JSON"
 			return out
 		}
+		if g.engine != nil {
+			out.sample.Add(b)
+		}
 		copyResponseHeaders(w, resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(b)
@@ -551,6 +613,9 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			buffered.WriteString(lr.line)
 			if strings.HasPrefix(lr.line, "data:") {
 				data := strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))
+				if g.engine != nil {
+					out.sample.Add([]byte(data))
+				}
 				if data != "[DONE]" {
 					if upstreamSSEError(data) {
 						out.reason = "upstream error event"
@@ -619,6 +684,9 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			}
 			idle.Reset(idleTimeout)
 			if lr.line != "" {
+				if g.engine != nil && strings.HasPrefix(lr.line, "data:") {
+					out.sample.Add([]byte(strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))))
+				}
 				if strings.HasPrefix(lr.line, "data:") && upstreamSSEError(strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))) {
 					_, _ = io.WriteString(w, lr.line)
 					_, _ = io.WriteString(w, "\n")
@@ -832,6 +900,12 @@ func (g *gateway) finish(model, channel string, ok bool, status int, ttft, tps f
 	s := g.state(model, channel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	oldState := s.State
+	defer func() {
+		if oldState != s.State {
+			g.events.Publish(map[string]any{"type": "circuit", "model": model, "channel": channel, "state": s.State})
+		}
+	}()
 	s.ProbeInFlight = false
 	s.Recent = append(s.Recent, ok)
 	if len(s.Recent) > 20 {
@@ -895,6 +969,7 @@ func (g *gateway) status(w http.ResponseWriter, r *http.Request) {
 				remain = 0
 			}
 			e := entry{Model: model, Channel: p.Name, State: state, Disabled: s.Disabled, Cooldown: remain, TTFT: s.TTFT, TPS: s.TPS, Success: float64(success) / float64(max(1, len(s.Recent))), Sticky: s.Sticky}
+			e.Result = s.Fingerprint
 			s.mu.Unlock()
 			out[model] = append(out[model], e)
 		}
@@ -941,18 +1016,28 @@ func (g *gateway) addLog(v record) {
 	defer g.mu.Unlock()
 	g.logs[g.index] = v
 	g.index = (g.index + 1) % len(g.logs)
+	g.events.Publish(map[string]any{"type": "update", "model": v.Model})
 }
 func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 	if !g.authorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", 405)
 		return
 	}
 	var a struct {
 		Model   string `json:"model"`
 		Channel string `json:"channel"`
 		Action  string `json:"action"`
+		Session string `json:"session_id"`
 	}
 	if json.NewDecoder(r.Body).Decode(&a) != nil {
 		http.Error(w, "invalid JSON", 400)
+		return
+	}
+	if a.Action == "unpin" {
+		g.setPin(w, a.Model, a.Session, "")
 		return
 	}
 	valid := false
@@ -967,6 +1052,14 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown model/channel", 404)
 		return
 	}
+	switch a.Action {
+	case "pin":
+		g.setPin(w, a.Model, a.Session, a.Channel)
+		return
+	case "fingerprint", "calibrate":
+		g.manualCheck(w, r, a.Model, g.provider(a.Channel), a.Action == "calibrate")
+		return
+	}
 	s := g.state(a.Model, a.Channel)
 	s.mu.Lock()
 	switch a.Action {
@@ -975,6 +1068,7 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 	case "enable":
 		s.Disabled = false
 	case "recover":
+		s.Fingerprint = fingerprint.Result{Status: "Unknown"}
 		s.Disabled = false
 		s.State = "closed"
 		s.Failures = 0
@@ -1002,6 +1096,7 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Unlock()
+	g.events.Publish(map[string]any{"type": "update", "model": a.Model, "channel": a.Channel})
 	jsonResponse(w, 200, map[string]bool{"ok": true})
 }
 func (g *gateway) provider(name string) Provider {

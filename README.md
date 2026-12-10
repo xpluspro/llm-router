@@ -32,4 +32,10 @@ providers:
       gpt-6.2-astra: "gpt-6.2-astra"
 ```
 
-The dashboard uses Tailwind CSS and Alpine.js from CDNs. Provider health and request handling continue to work offline; the dashboard styling and polling UI need CDN access.
+## Fingerprints and terminal integration
+
+Open the dashboard, choose a trusted channel for the logical model and select **设为基准**. Calibration writes `baselines.yaml` next to the configuration file by default. **指纹检测** samples the selected channel directly. The default check makes 3 tokenizer requests and 20 preference requests with a one-token output cap per request. Input tokens and provider request minimums may also incur charges. OpenAI channels use Chat Completions for probes by default. Set `fingerprint_api: responses` on a Responses-only provider that supports one-token requests.
+
+`Verified` means agreement with the calibrated prompt-token count and distribution at the configured threshold. Prompt wrappers, sampling variation and provider reporting can change either signal. A persistent positive offset is labeled `Injected` as a suspicion. Both `Injected` and `Degraded` follow `on_degraded`. Use `warn_only` to measure variation, `demote` for fallback, or `quarantine` for exclusion. A successful recheck or manual recovery releases quarantine. Pins are scoped by session and model and respect channel availability.
+
+The dashboard and terminal adapters subscribe to `GET /api/events`. The dashboard uses Tailwind CSS and Alpine.js from CDNs. Keep the listener on loopback or configure authentication before exposing session events. See [plugin installation and commands](plugin/README.md).
