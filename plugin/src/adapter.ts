@@ -221,6 +221,8 @@ export interface RouterPluginRuntime {
   readonly client: RouterClient;
   readonly providerName: string;
   readonly controllers: Set<AbortController>;
+  normalStatus?: string;
+  activeContext?: HostContext;
   stop: () => void;
   stopEvents: () => void;
   startEvents: (context: HostContext, highlightMs: number) => void;
