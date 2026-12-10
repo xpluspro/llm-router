@@ -636,16 +636,15 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 		flusher.Flush()
 	}
 	out.ok = true
-	count := int64(buffered.Len())
 	streamStart := time.Now()
+	defer func() {
+		out.tps = out.sample.OutputTokens / time.Since(streamStart).Seconds()
+	}()
+	finished := false
 	if firstErr != nil {
 		if firstErr != io.EOF {
 			out.ok = false
 			out.reason = firstErr.Error()
-		}
-		elapsed := time.Since(streamStart).Seconds()
-		if elapsed > 0 {
-			out.tps = float64(count) / 4 / elapsed
 		}
 		return out
 	}
@@ -654,7 +653,9 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 	for {
 		select {
 		case <-parent.Done():
-			out.reason = "client disconnected"
+			if !finished {
+				out.reason = "client disconnected"
+			}
 			return out
 		case <-idle.C:
 			out.ok = false
@@ -671,7 +672,16 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			idle.Reset(idleTimeout)
 			if lr.line != "" {
 				if strings.HasPrefix(lr.line, "data:") {
-					out.sample.Add([]byte(strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))))
+					data := strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))
+					event := out.sample.Add([]byte(data))
+					if data == "[DONE]" || event["type"] == "response.completed" || event["type"] == "message_stop" {
+						finished = true
+					} else if choices, ok := event["choices"].([]any); ok && len(choices) == 1 {
+						choice, _ := choices[0].(map[string]any)
+						if reason, _ := choice["finish_reason"].(string); reason != "" {
+							finished = true
+						}
+					}
 				}
 				if strings.HasPrefix(lr.line, "data:") && upstreamSSEError(strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))) {
 					_, _ = io.WriteString(w, lr.line)
@@ -683,8 +693,7 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 					out.reason = "upstream error event"
 					return out
 				}
-				n, _ := io.WriteString(w, lr.line)
-				count += int64(n)
+				_, _ = io.WriteString(w, lr.line)
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -693,10 +702,6 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 				if lr.err != io.EOF {
 					out.ok = false
 					out.reason = lr.err.Error()
-				}
-				elapsed := time.Since(streamStart).Seconds()
-				if elapsed > 0 {
-					out.tps = float64(count) / 4 / elapsed
 				}
 				return out
 			}
