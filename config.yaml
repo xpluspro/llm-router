@@ -1,50 +1,58 @@
 server:
-  listen: "127.0.0.1:8080"
-  api_key: ""
+    listen: "127.0.0.1:8080"
+    api_key: ""
 routing:
-  default_strategy: adaptive
-  probing:
-    active_health_probe: true
-    active_fingerprint_probe: true
-  ttft_timeout_sec: 30
-  stream_idle_timeout_sec: 60
-  max_retries: 2
-  sticky_ttl_min: 30
-  min_tps_threshold: 10
-  circuit_breaker:
-    failure_threshold: 2
-    base_cooldown_sec: 60
+    default_strategy: adaptive
+    probing:
+        active_health_probe: true
+        active_fingerprint_probe: true
+    ttft_timeout_sec: 30
+    stream_idle_timeout_sec: 60
+    max_retries: 2
+    sticky_ttl_min: 30
+    min_tps_threshold: 10
+    circuit_breaker:
+        failure_threshold: 2
+        base_cooldown_sec: 60
 pricing:
-  base_file: ./pricing.yaml
-  usd_to_cny: 7.2  # Shared exchange-rate assumption for estimates
-  input_weight: 0.75
-  output_weight: 0.25
+    base_file: ./pricing.yaml
+    usd_to_cny: 7.2 # Shared exchange-rate assumption for estimates
+    input_weight: 0.75
+    output_weight: 0.25
 providers:
-  - name: "cctq"
-    protocol: "openai"
-    base_url: "https://www.cctq.ai/v1"
-    api_key: "${CCTQ_GPT_API_KEY}"
-    priority: 10
-    ttft_timeout_sec: 60
-    price_multiplier: 1.0
-    models:
-      gpt-6.2-astra: "gpt-6.2-astra"
-  - name: "micu"
-    protocol: "openai"
-    base_url: "https://www.micuapi.ai/v1"
-    api_key: "${MICU_GPT_API_KEY}"
-    priority: 5
-    price_multiplier: 1.0
-    models:
-      gpt-6.2-astra: "gpt-6.2-astra"
-
+    - name: "cctq"
+      protocol: "openai"
+      base_url: "https://www.cctq.ai/v1"
+      api_key: "${CCTQ_GPT_API_KEY}"
+      priority: 10
+      ttft_timeout_sec: 60
+      price_multiplier: 1.0
+      models:
+        gpt-6.2-astra: "gpt-6.2-astra"
+    - name: "micu"
+      protocol: "openai"
+      base_url: "https://www.micuapi.ai/v1"
+      api_key: "${MICU_GPT_API_KEY}"
+      priority: 5
+      price_multiplier: 1.0
+      models:
+        gpt-6.2-astra: "gpt-6.2-astra"
+    - api_key: ${MICU_GPT_CHEAP_API_KEY}
+      base_url: https://www.micuapi.ai/v1
+      models:
+        gpt-6.2-astra: gpt-6.2-astra
+      name: micu-cheap
+      price_multiplier: 0.2
+      priority: 4
+      protocol: openai
 fingerprint:
-  enabled: true
-  baseline_file: ./baselines.yaml
-  interval_min: 180
-  only_when_active: true
-  on_degraded: quarantine
-  anomaly_ttft_drop_ratio: 0.5
-  tokenizer_repeats: 3
-  dist_sample_count: 20
-  js_threshold: 0.20
+    enabled: true
+    baseline_file: ./baselines.yaml
+    tokenizer_probe: "Reply OK. Sample text: Hello世界🚀const x = (a, b) => a ** b; 𠮷野家"
+    interval_min: 180
+    only_when_active: true
+    on_degraded: quarantine
+    anomaly_ttft_drop_ratio: 0.5
+    tokenizer_repeats: 3
+    dist_sample_count: 20
+    js_threshold: 0.20
