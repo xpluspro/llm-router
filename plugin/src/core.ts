@@ -1,5 +1,5 @@
 /** Public wire types for the router management API. */
-export type RouterEventType = "circuit" | "retry" | "route" | "fingerprint" | "update" | "strategy";
+export type RouterEventType = "circuit" | "retry" | "route" | "update" | "strategy";
 
 export interface StatusRow {
   model: string;
@@ -15,14 +15,6 @@ export interface StatusRow {
   model_strategy?: string;
   effective_cost_cny?: number | null;
   active_health_probe?: boolean | string;
-  active_fingerprint_probe?: boolean | string;
-  fingerprint_status?: string;
-  last_fingerprint_at?: string;
-  tokenizer_delta?: number;
-  js_divergence?: number;
-  fail_reason?: string;
-  distribution?: unknown;
-  baseline_distribution?: unknown;
 }
 
 export type StatusMap = Record<string, StatusRow[]>;
@@ -49,33 +41,21 @@ export interface RouterEvent {
   today_cost_cny?: number;
   scope?: "global" | "model" | "session";
   target?: string;
-  fingerprint_status?: string;
 
 }
 export interface ActionRequest {
   model: string;
   channel?: string;
-  action: "pin" | "unpin" | "disable" | "enable" | "recover" | "probe" | "fingerprint" | "calibrate";
+  action: "pin" | "unpin" | "disable" | "enable" | "recover" | "probe";
   session_id?: string;
 }
 
-export interface FingerprintResult {
-  fingerprint_status?: string;
-  last_fingerprint_at?: string;
-  tokenizer_delta?: number;
-  js_divergence?: number;
-  fail_reason?: string;
-  distribution?: unknown;
-  baseline_distribution?: unknown;
-  [key: string]: unknown;
-}
 
 export interface RouterClientOptions {
   baseUrl?: string;
   apiKey?: string;
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
-  samplingTimeoutMs?: number;
 }
 
 export function normalizeBaseUrl(value = "http://127.0.0.1:8080"): string {
@@ -120,14 +100,12 @@ export class RouterClient {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly timeoutMs: number;
-  readonly samplingTimeoutMs: number;
   private readonly requestFetch: typeof globalThis.fetch;
 
   constructor(options: RouterClientOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? env("LLM_ROUTER_URL") ?? env("LLM_ROUTER_BASE_URL"));
     this.apiKey = options.apiKey ?? env("LLM_ROUTER_API_KEY") ?? "";
     this.timeoutMs = options.timeoutMs ?? 5000;
-    this.samplingTimeoutMs = options.samplingTimeoutMs ?? 120000;
     this.requestFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -189,16 +167,10 @@ export class RouterClient {
       signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
-    }, request.action === "fingerprint" || request.action === "calibrate" ? this.samplingTimeoutMs : this.timeoutMs);
+    }, this.timeoutMs);
   }
 
-  fingerprint(model: string, channel: string, session_id?: string, signal?: AbortSignal): Promise<FingerprintResult> {
-    return this.action({ model, channel, session_id, action: "fingerprint" }, signal) as Promise<FingerprintResult>;
-  }
 
-  calibrate(model: string, channel: string, session_id?: string, signal?: AbortSignal): Promise<FingerprintResult> {
-    return this.action({ model, channel, session_id, action: "calibrate" }, signal) as Promise<FingerprintResult>;
-  }
 
   /** Read native SSE data frames. The router intentionally emits unnamed events. */
   async *events(signal?: AbortSignal): AsyncGenerator<RouterEvent> {

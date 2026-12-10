@@ -12,8 +12,8 @@ test("keeps host model costs in native units and renders effective CNY per-milli
   const model = modelFromDiscovery({ id: "priced" });
   assert.equal(model?.cost.input, 0);
   assert.equal(model?.cost.output, 0);
-  const rendered = renderStatus({ priced: [{ model: "priced", channel: "provider", state: "closed", disabled: false, cooldown: 0, ttft: 0, tps: 0, success: 1, sticky: 0, model_strategy: "quality_first", effective_cost_cny: 0 }] });
-  assert.equal(rendered.includes("strategy=quality_first"), true);
+  const rendered = renderStatus({ priced: [{ model: "priced", channel: "provider", state: "closed", disabled: false, cooldown: 0, ttft: 0, tps: 0, success: 1, sticky: 0, model_strategy: "adaptive", effective_cost_cny: 0 }] });
+  assert.equal(rendered.includes("strategy=adaptive"), true);
   assert.equal(rendered.includes("price_cny_per_million=0.0000"), true);
 });
 

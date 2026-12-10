@@ -4,7 +4,7 @@ Single-binary Go reverse proxy for OpenAI Chat Completions, OpenAI Responses, an
 
 ## Run
 
-1. Set `CCTQ_GPT_API_KEY` and `MICU_GPT_API_KEY` in the environment.
+1. Set `CCTQ_GPT_API_KEY`, `MICU_GPT_API_KEY`, and `MICU_GPT_CHEAP_API_KEY` for the three channels in `config.yaml`.
 2. Review `config.yaml` and its logical-to-upstream model mappings.
 3. Run `go run ./cmd/router -config config.yaml`, or build with `go build -o llm-router ./cmd/router` and run `./llm-router -config config.yaml`.
 4. Open `http://127.0.0.1:8080/ui`. The gateway exposes `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`.
@@ -54,18 +54,14 @@ providers:
       gpt-6.2-astra: "gpt-6.2-astra"
 ```
 
-## Fingerprints and terminal integration
-
-Open the dashboard, choose a trusted channel for the logical model and select **设为基准**. Calibration writes `baselines.yaml` next to the configuration file by default. **指纹检测** samples the selected channel directly. The default check makes 3 tokenizer requests and 20 preference requests with a one-token output cap per request. Input tokens and provider request minimums may also incur charges. OpenAI channels use Chat Completions for probes by default. Set `fingerprint_api: responses` on a Responses-only provider that supports one-token requests.
-
-`Verified` means the sampled prompt-token count and preference distribution agree with a trusted baseline within the configured tolerances. Choose a model that returns visible output with a one-token limit. An empty preference response or missing prompt-token count makes the calibration fail and preserves the previous baseline. Recalibrate older baselines containing empty samples. A tokenizer offset outside tolerance or excessive divergence yields `Degraded`; either signal can also arise from a different prompt wrapper or sampling variation. Both `Injected` and `Degraded` follow `on_degraded`. Use `warn_only` to measure variation, `demote` for fallback, or `quarantine` for exclusion. A successful recheck or manual recovery releases quarantine. Pins are scoped by session and model and respect channel availability.
+## Terminal integration
 
 The dashboard and terminal adapters subscribe to `GET /api/events`. The dashboard uses Tailwind CSS and Alpine.js from CDNs. Keep the listener on loopback or configure authentication before exposing session events. See [plugin installation and commands](plugin/README.md).
 
 ## Routing and passive operation
 
-Selection resolves `X-Router-Strategy` → native session override (`/router mode`) → `routing.model_strategies` → `routing.default_strategy`. `adaptive` balances health and priority, `quality_first` prefers verified channels and excludes suspect ones, `speed_first` weights TTFT/TPS 60:40 and uses 60% of the configured first-token timeout, `cost_first` puts unknown prices last, and `strict_priority` always retries the highest available non-suspect primary first. Runtime strategy overrides reset on restart. The log records the strategy actually used for each request.
+Selection resolves `X-Router-Strategy` → session override (`/router mode`) → `routing.model_strategies` → `routing.default_strategy`. `adaptive` balances health and priority. `speed_first` weights TTFT/TPS 60:40 and uses 60% of the configured first-token timeout. `cost_first` orders channels by configured effective price and puts unknown prices last. `strict_priority` starts with the highest available priority. Runtime overrides reset on restart. Each request log records its strategy and retry trace.
 
-For zero automatic probe requests set **both** `routing.probing.active_health_probe` and `active_fingerprint_probe` to `false`. Each provider can independently override either setting. Cooldown then admits a single real request; passive metadata checks and ordinary failover continue. Manual probe, fingerprint and calibration actions still contact the provider and may incur charges.
+Set `routing.probing.active_health_probe: false` to use real requests for recovery after circuit cooldown. Providers can override this setting individually. Manual health probes contact the provider and may incur charges.
 
 `GET /api/status?summary=1` returns strategy defaults and today’s estimated CNY spend. Daily totals use the server’s local date and survive log-ring eviction, but not process restart. Unknown charges are not counted. These are request estimates, not provider invoices.

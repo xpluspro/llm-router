@@ -24,7 +24,7 @@ Configuration is available through environment variables:
 - `LLM_ROUTER_BINARY`: executable to start, default `llm-router`
 - `LLM_ROUTER_CONFIG`: optional config path passed as `-config`
 
-Autostart is opt-in. Starting the plugin never makes provider requests or fingerprint/calibration calls; model discovery and commands handle an unavailable router without failing host startup.
+Autostart is opt-in. Starting the plugin never makes provider requests or management actions; model discovery and commands handle an unavailable router without failing host startup.
 
 ## Commands
 
@@ -38,7 +38,5 @@ The extension registers `/router` and `/router-status`, plus:
 - `/router-enable MODEL CHANNEL`
 - `/router-recover MODEL CHANNEL`
 - `/router-probe MODEL CHANNEL`
-- `/router-fingerprint MODEL CHANNEL`
-- `/router-calibrate MODEL CHANNEL`
 
 The model argument defaults to the active model. `unpin` intentionally omits `channel`; the router removes the pin for the current session and model.

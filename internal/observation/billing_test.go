@@ -24,16 +24,6 @@ func TestBilledUsageEnvelopes(t *testing.T) {
 			if [4]float64{a, b, c, d} != tc.want || ok != tc.ok {
 				t.Fatalf("got %v %v", [4]float64{a, b, c, d}, ok)
 			}
-			if s.CacheReadTokens != tc.want[2] || s.CacheCreationTokens != tc.want[3] || s.HasCache != (tc.want[2] > 0 || tc.want[3] > 0) || s.CacheHit != (tc.want[2] > 0) {
-				t.Fatalf("cache observation=%+v, want read=%v creation=%v", s, tc.want[2], tc.want[3])
-			}
 		})
-	}
-}
-func TestReportedZeroCacheIsPresentButNotHit(t *testing.T) {
-	var s Sample
-	s.Add([]byte(`{"usage":{"prompt_tokens":100,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}`))
-	if !s.HasCache || s.CacheHit || s.CacheReadTokens != 0 {
-		t.Fatalf("zero cache metric=%+v", s)
 	}
 }

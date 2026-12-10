@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"llm-router/internal/admin"
-	"llm-router/internal/fingerprint"
 	"llm-router/internal/observation"
 	"llm-router/internal/pricing"
 	"llm-router/internal/router"
@@ -32,9 +31,8 @@ import (
 )
 
 type Config struct {
-	Pricing     pricing.Config     `yaml:"pricing"`
-	Fingerprint fingerprint.Config `yaml:"fingerprint"`
-	Server      struct {
+	Pricing pricing.Config `yaml:"pricing"`
+	Server struct {
 		Listen string `yaml:"listen"`
 		APIKey string `yaml:"api_key"`
 	} `yaml:"server"`
@@ -62,10 +60,8 @@ type Provider struct {
 	ModelMultipliers       map[string]float64       `yaml:"model_multipliers"`
 	OutputMultipliers      map[string]float64       `yaml:"output_multipliers"`
 	ActiveHealthProbe      *bool                    `yaml:"active_health_probe"`
-	ActiveFingerprintProbe *bool                    `yaml:"active_fingerprint_probe"`
 	Name                   string                   `yaml:"name"`
 	Protocol               string                   `yaml:"protocol"`
-	FingerprintAPI         string                   `yaml:"fingerprint_api"`
 	BaseURL                string                   `yaml:"base_url"`
 	APIKey                 string                   `yaml:"api_key"`
 	Priority               int                      `yaml:"priority"`
@@ -79,10 +75,6 @@ type ModelOverride struct {
 	StreamIdleTimeout *int `yaml:"stream_idle_timeout_sec"`
 }
 type stats struct {
-	Fingerprint   fingerprint.Result
-	Observation   observation.Tracker
-	Checking      bool
-	NextCheck     time.Time
 	mu            sync.Mutex
 	State         string    `json:"state"`
 	Disabled      bool      `json:"disabled"`
@@ -96,12 +88,10 @@ type stats struct {
 	ProbeInFlight bool      `json:"-"`
 }
 type entry struct {
-	fingerprint.Result
 	DefaultStrategy  string   `json:"default_strategy"`
 	ModelStrategy    string   `json:"model_strategy"`
 	Price            *float64 `json:"effective_cost_cny"`
 	HealthProbe      bool     `json:"active_health_probe"`
-	FingerprintProbe bool     `json:"active_fingerprint_probe"`
 	Today            float64  `json:"today_cost_cny"`
 	Model            string   `json:"model"`
 	Channel          string   `json:"channel"`
@@ -132,7 +122,6 @@ type gateway struct {
 	modes       strategyState
 	costDate    string
 	dailyCost   float64
-	engine      *fingerprint.Engine
 	events      admin.Broker
 	pins        map[string]string
 	lastTraffic time.Time
@@ -151,7 +140,7 @@ func (g *gateway) state(model, channel string) *stats {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.states[key] == nil {
-		g.states[key] = &stats{State: "closed", Fingerprint: fingerprint.Result{Status: "Unknown"}}
+		g.states[key] = &stats{State: "closed"}
 	}
 	return g.states[key]
 }
@@ -188,7 +177,6 @@ func main() {
 		log.Fatal(err)
 	}
 	var cfg Config
-	cfg.Fingerprint = fingerprint.Defaults()
 	cfg.Routing.Retries = 2
 	if err = yaml.Unmarshal(b, &cfg); err != nil {
 		log.Fatal(err)
@@ -208,16 +196,6 @@ func main() {
 	g := &gateway{cfg: cfg, client: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 64, IdleConnTimeout: 90 * time.Second}}, states: map[string]*stats{}, sticky: map[string]stickyItem{}, logs: make([]record, 100), ui: ui}
 	if err := g.initPricing(*configPath); err != nil {
 		log.Fatal(err)
-	}
-	if cfg.Fingerprint.Enabled {
-		if !filepath.IsAbs(cfg.Fingerprint.BaselineFile) {
-			cfg.Fingerprint.BaselineFile = filepath.Join(filepath.Dir(*configPath), cfg.Fingerprint.BaselineFile)
-		}
-		g.engine, err = fingerprint.Open(cfg.Fingerprint)
-		if err != nil {
-			log.Fatal(err)
-		}
-		go g.fingerprintLoop()
 	}
 	go g.probeLoop()
 	mux := http.NewServeMux()
@@ -272,11 +250,6 @@ func (c *Config) defaults() {
 func (c Config) validate() error {
 	if err := c.validateStrategies(); err != nil {
 		return err
-	}
-	if c.Fingerprint.Enabled {
-		if err := c.Fingerprint.Validate(); err != nil {
-			return err
-		}
 	}
 	if len(c.Providers) == 0 {
 		return errors.New("at least one provider is required")
@@ -407,7 +380,7 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 	var final *result
 	previous, failure := "", ""
 	for _, p := range candidates {
-		if !g.reserve(req.Model, p.Name, strategy) {
+		if !g.reserve(req.Model, p.Name) {
 			continue
 		}
 		if previous != "" {
@@ -417,14 +390,15 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		out := g.call(context.WithValue(r.Context(), strategyKey{}, strategy), w, r, p, req.Model, body, req.Stream)
 		out.strategy = strategy
 		trace = append(trace, p.Name+"("+out.reason+")")
-		g.finish(req.Model, p.Name, out.ok, out.status, out.ttft, out.tps)
-		if r.Context().Err() == nil && out.ok {
-			g.observe(req.Model, p, r.Header.Get("X-Session-Id"), out)
+		if r.Context().Err() != nil {
+			g.abandon(req.Model, p.Name)
+		} else {
+			g.finish(req.Model, p.Name, out.ok, out.status, out.ttft, out.tps)
 		}
 		previous, failure = p.Name, out.reason
 		if out.ok || out.committed {
 			final = out
-			if out.ok {
+			if out.ok && r.Context().Err() == nil {
 				g.bind(session, req.Model, p.Name, strategy)
 				g.publishRoute(req.Model, p.Name, r.Header.Get("X-Session-Id"), out)
 			}
@@ -874,22 +848,6 @@ func sessionKey(r *http.Request, b []byte, req struct {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
-func (g *gateway) bind(session, model, channel string, strategy string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	key := session + "\x00" + model
-	if _, exists := g.sticky[key]; !exists && len(g.sticky) >= 4096 {
-		var oldest string
-		for k, v := range g.sticky {
-			if oldest == "" || v.touched.Before(g.sticky[oldest].touched) {
-				oldest = k
-			}
-		}
-		delete(g.sticky, oldest)
-	}
-	now := time.Now()
-	g.sticky[key] = stickyItem{channel: channel, strategy: strategy, expires: now.Add(time.Duration(g.cfg.Routing.StickyTTL) * time.Minute), touched: now}
-}
 func (g *gateway) finish(model, channel string, ok bool, status int, ttft, tps float64) {
 	s := g.state(model, channel)
 	s.mu.Lock()
@@ -969,14 +927,13 @@ func (g *gateway) status(w http.ResponseWriter, r *http.Request) {
 				remain = 0
 			}
 			e := entry{Model: model, Channel: p.Name, State: state, Disabled: s.Disabled, Cooldown: remain, TTFT: s.TTFT, TPS: s.TPS, Success: float64(success) / float64(max(1, len(s.Recent))), Sticky: s.Sticky}
-			e.Result = s.Fingerprint
 			s.mu.Unlock()
 			e.DefaultStrategy = summary.Default
 			e.ModelStrategy = summary.Models[model]
 			if e.ModelStrategy == "" {
 				e.ModelStrategy = summary.Default
 			}
-			e.HealthProbe, e.FingerprintProbe = g.healthEnabled(p), g.fingerprintEnabled(p)
+			e.HealthProbe = g.healthEnabled(p)
 			e.Price, e.Today = g.quote(model, p), summary.Today
 			out[model] = append(out[model], e)
 		}
@@ -1067,9 +1024,6 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 	case "pin":
 		g.setPin(w, a.Model, a.Session, a.Channel)
 		return
-	case "fingerprint", "calibrate":
-		g.manualCheck(w, r, a.Model, g.provider(a.Channel), a.Action == "calibrate")
-		return
 	}
 	s := g.state(a.Model, a.Channel)
 	s.mu.Lock()
@@ -1079,7 +1033,6 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 	case "enable":
 		s.Disabled = false
 	case "recover":
-		s.Fingerprint = fingerprint.Result{Status: "Unknown"}
 		s.Disabled = false
 		s.State = "closed"
 		s.Failures = 0
@@ -1098,7 +1051,11 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request) {
 		}
 		probeReq.Header = make(http.Header)
 		res := g.call(ctx, httptest.NewRecorder(), probeReq, p, a.Model, payload, false)
-		g.finish(a.Model, a.Channel, res.ok, res.status, res.ttft, res.tps)
+		if ctx.Err() != nil {
+			g.abandon(a.Model, a.Channel)
+		} else {
+			g.finish(a.Model, a.Channel, res.ok, res.status, res.ttft, res.tps)
+		}
 		jsonResponse(w, 200, map[string]any{"ok": res.ok, "ttft": res.ttft, "error": res.reason})
 		return
 	default:

@@ -102,12 +102,9 @@ function statusText(status: StatusMap): string {
   const rows = Object.values(status).flat();
   if (!rows.length) return "Router: Offline or no models";
   return rows.map(row => {
-    const fingerprint = row.fingerprint_status ?? "Unknown";
-    const tokenizer = row.tokenizer_delta === undefined ? "" : ` tokenizer=${row.tokenizer_delta}`;
-    const divergence = row.js_divergence === undefined ? "" : ` js=${row.js_divergence.toFixed(3)}`;
     const strategy = row.model_strategy ?? row.strategy;
     const cost = row.effective_cost_cny === null || row.effective_cost_cny === undefined ? "" : ` price_cny_per_million=${row.effective_cost_cny.toFixed(4)}`;
-    return `${row.model}/${row.channel} ${row.state}${strategy ? ` strategy=${strategy}` : ""}${cost} ttft=${row.ttft.toFixed(2)}s tps=${row.tps.toFixed(1)} fingerprint=${fingerprint}${tokenizer}${divergence}`;
+    return `${row.model}/${row.channel} ${row.state}${strategy ? ` strategy=${strategy}` : ""}${cost} ttft=${row.ttft.toFixed(2)}s tps=${row.tps.toFixed(1)}`;
   }).join(" | ");
 }
 
@@ -116,14 +113,13 @@ function highlightForEvent(event: RouterEvent): Highlight | undefined {
   const cost = event.effective_cost_cny === null || event.effective_cost_cny === undefined ? "" : ` price_cny_per_million=${event.effective_cost_cny.toFixed(4)}`;
   if (event.type === "retry") return { text: `Router: ${event.from ?? "previous"} -> ${event.channel ?? "next"}${event.reason ? ` (${event.reason})` : ""}`, level: "warning" };
   if (event.type === "route" || event.type === "update") {
-    const fingerprint = event.fingerprint_status ? ` - ${event.fingerprint_status}` : "";
     const timing = event.ttft === undefined && event.tps === undefined ? "" : ` - ${event.ttft?.toFixed(1) ?? "?"}s - ${event.tps?.toFixed(1) ?? "?"}t/s`;
-    return { text: `Router: ${event.channel ?? "provider"}${strategy ? ` strategy=${strategy}` : ""}${cost}${timing} [${event.type === "update" ? "updated" : "ok"}]${fingerprint}`, level: "info" };
+    return { text: `Router: ${event.channel ?? "provider"}${strategy ? ` strategy=${strategy}` : ""}${cost}${timing} [${event.type === "update" ? "updated" : "ok"}]`, level: "info" };
   }
-  if (event.type === "fingerprint") return { text: `Router: ${event.channel ?? "provider"} - ${event.fingerprint_status ?? event.reason ?? "fingerprint warning"}`, level: "warning" };
   if (event.type === "circuit") return { text: `Router: ${event.channel ?? "provider"} - circuit ${event.reason ?? "changed"}`, level: "warning" };
   return undefined;
 }
+
 
 export function registerRouterExtension(host: HostApi, options: RouterPluginOptions = {}): RouterPluginRuntime {
   const client = new RouterClient(options);
@@ -281,7 +277,7 @@ async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext,
 }
 
 function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: boolean): void {
-  type Action = "pin" | "unpin" | "disable" | "enable" | "recover" | "probe" | "fingerprint" | "calibrate";
+  type Action = "pin" | "unpin" | "disable" | "enable" | "recover" | "probe";
   const notifyOffline = (context: HostCommandContext) => context.ui?.notify?.("Router: Offline", "warning");
   const status = async (_args: string, context: HostCommandContext) => {
     try {
@@ -296,9 +292,7 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
     const parsed = parseModelChannel(context, args);
     if (!parsed.model) return context.ui?.notify?.("Usage: /router action MODEL [CHANNEL]", "warning");
     try {
-      const result = await runtime.client.action({ model: parsed.model, channel: kind === "unpin" ? undefined : parsed.channel, action: kind, session_id: sessionIdFromContext(context) });
-      const fingerprint = result.fingerprint_status ? ` fingerprint=${result.fingerprint_status}` : "";
-      context.ui?.notify?.(`Router ${kind}: ${parsed.model}${parsed.channel ? `/${parsed.channel}` : ""}${fingerprint}`, "info");
+      context.ui?.notify?.(`Router ${kind}: ${parsed.model}${parsed.channel ? `/${parsed.channel}` : ""}`, "info");
     } catch (error) {
       context.ui?.notify?.(`Router ${kind} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
@@ -322,30 +316,20 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
     if (command === "mode") return mode(parts.slice(1).join(" "), context);
     if (command === "status") return status("", context);
     if (!model) return context.ui?.notify?.("Router: no active model", "warning");
-    if (command === "pin" || command === "unpin" || command === "ban" || command === "unban" || command === "calibrate" || command === "check") {
+    if (command === "pin" || command === "unpin" || command === "ban" || command === "unban") {
       const channel = parts[1];
-      if (command === "check" && !channel) {
-        try {
-          const current = await runtime.client.status();
-          for (const row of current[model] ?? []) await action("fingerprint")(`${model} ${row.channel}`, context);
-        } catch {
-          notifyOffline(context);
-        }
-        return;
-      }
-      const kind: Action = command === "ban" ? "disable" : command === "unban" ? "enable" : command === "check" ? "fingerprint" : command;
+      const kind: Action = command === "ban" ? "disable" : command === "unban" ? "enable" : command;
       return action(kind)(`${model}${channel ? ` ${channel}` : ""}`, context);
     }
-    return context.ui?.notify?.("Usage: /router [status|pin CHANNEL|unpin|check [CHANNEL]|calibrate CHANNEL|ban CHANNEL|unban CHANNEL]", "warning");
+    return context.ui?.notify?.("Usage: /router [status|pin CHANNEL|unpin|ban CHANNEL|unban CHANNEL]", "warning");
   };
 
   host.registerCommand?.("router", { description: "Show or control router status", handler: router });
   host.registerCommand?.("router-status", { description: "Show router status", handler: status });
   host.registerCommand?.("router-mode", { description: "Set persistent session routing strategy", handler: mode });
-  for (const kind of ["pin", "unpin", "disable", "enable", "recover", "probe", "fingerprint", "calibrate"] as const) {
+  for (const kind of ["pin", "unpin", "disable", "enable", "recover", "probe"] as const) {
     host.registerCommand?.(`router-${kind}`, { description: `${kind} a router channel`, handler: action(kind) });
   }
-  host.registerCommand?.("router-check", { description: "Run router fingerprint checks", handler: action("fingerprint") });
   host.registerCommand?.("router-ban", { description: "Disable a router channel", handler: action("disable") });
   host.registerCommand?.("router-unban", { description: "Enable a router channel", handler: action("enable") });
 }

@@ -12,7 +12,7 @@
 <div class="flex items-center gap-4 flex-wrap border-b border-zinc-800 px-6 py-3 text-sm">
   <label>全局策略 <select class="control" @change="setStrategy('global','',$event.target.value)"><template x-for="s in strategies" :key="s"><option :value="s" :selected="s === summary.default_strategy" x-text="s"></option></template></select></label>
   <span>今日估算花费 <strong x-text="money(summary.today_cost_cny)"></strong></span>
-  <span class="text-zinc-400">默认探针 · 健康 <span x-text="probeLabel(summary.active_health_probe)"></span> / 指纹 <span x-text="probeLabel(summary.active_fingerprint_probe)"></span></span>
+  <span class="text-zinc-400">默认探针 · 健康 <span x-text="probeLabel(summary.active_health_probe)"></span></span>
   <button class="control" @click="openImport()">导入倍率</button>
 </div>
 <dialog x-ref="importDialog" class="w-full max-w-xl bg-zinc-900 text-zinc-100 rounded p-5" @cancel="if(importBusy) $event.preventDefault()">
@@ -51,20 +51,17 @@
 </label>
 </div>
 <div class="overflow-x-auto border border-zinc-800 rounded">
-<table class="w-full text-sm min-w-[1250px]">
+<table class="w-full text-sm min-w-[1000px]">
 <thead class="bg-zinc-900 text-zinc-400">
 <tr>
 <th class="text-left px-3 py-2">渠道</th>
 <th class="text-left px-3 py-2">状态</th>
 <th>折算单价 (CNY / 1M)</th>
-<th>健康 / 指纹探针</th>
+<th>健康探针</th>
 <th class="text-right px-3 py-2">TTFT</th>
 <th class="text-right px-3 py-2">TPS</th>
 <th class="text-right px-3 py-2">成功率</th>
 <th class="text-right px-3 py-2">粘性会话</th>
-<th class="text-left px-3 py-2">指纹</th>
-<th class="text-right px-3 py-2">Tokenizer Δ</th>
-<th class="text-right px-3 py-2">JS divergence</th>
 <th class="text-left px-3 py-2">失败原因</th>
 <th class="text-left px-3 py-2">操作</th>
 </tr>
@@ -80,11 +77,7 @@
 </td>
 <td class="text-right" x-text="money(c.effective_cost_cny)">
 </td>
-<td class="whitespace-nowrap text-xs">
-<span :class="probeClass(c.active_health_probe)" x-text="probeLabel(c.active_health_probe)">
-</span> / <span :class="probeClass(c.active_fingerprint_probe)" x-text="probeLabel(c.active_fingerprint_probe)">
-</span>
-</td>
+<td class="whitespace-nowrap text-xs"><span :class="probeClass(c.active_health_probe)" x-text="probeLabel(c.active_health_probe)"></span></td>
 <td class="px-3 py-2 text-right tabular-nums" x-text="number(c.ttft, 2, 's')">
 </td>
 <td class="px-3 py-2 text-right tabular-nums" x-text="number(c.tps, 1)">
@@ -93,30 +86,10 @@
 </td>
 <td class="px-3 py-2 text-right tabular-nums" x-text="c.sticky || 0">
 </td>
-<td class="px-3 py-2 whitespace-nowrap" x-text="c.fingerprint_status || '—'">
-</td>
-<td class="px-3 py-2 text-right tabular-nums" x-text="number(c.tokenizer_delta, 3)">
-</td>
-<td class="px-3 py-2 text-right tabular-nums" x-text="number(c.js_divergence, 3)">
-</td>
 <td class="px-3 py-2 max-w-[240px] truncate text-red-300" :title="c.fail_reason || ''" x-text="c.fail_reason || '—'">
 </td>
 <td class="px-3 py-2 whitespace-nowrap">
-<button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'probe')">探测</button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,c.disabled?'enable':'disable')" x-text="c.disabled?'启用':'禁用'">
-</button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'recover')">恢复</button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'fingerprint')">指纹</button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'calibrate')">校准</button>
-</td>
-</tr>
-<tr class="border-t border-zinc-900 bg-zinc-950/60 text-xs text-zinc-500">
-<td class="px-3 py-1" colspan="2">分布</td>
-<td class="px-3 py-1" colspan="4" x-text="distribution(c.distribution)">
-</td>
-<td class="px-3 py-1" colspan="7">
-<span>基线 </span>
-<span x-text="distribution(c.baseline_distribution)">
-</span>
-<span x-show="c.last_fingerprint_at"> · <span x-text="c.last_fingerprint_at">
-</span>
-</span>
+<button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'probe')">探测</button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,c.disabled?'enable':'disable')" x-text="c.disabled?'启用':'禁用'"></button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'recover')">恢复</button>
 </td>
 </tr>
 </tbody>
@@ -195,7 +168,7 @@
 <script>
 function dashboard() {
   return {
-    status: {}, logs: [], summary: {}, strategies: ['adaptive','quality_first','speed_first','cost_first','strict_priority'],
+    status: {}, logs: [], summary: {}, strategies: ['adaptive','speed_first','cost_first','strict_priority'],
     paused: false, connected: false, updated: '', error: '', apiKey: '', sessionId: '', sessionModel: '',
     streamAbort: null, resyncTimer: null, requestId: 0, importProvider: '', importUrl: '', importJson: '', preview: null, importBusy: false, importError: '',
     start() {
@@ -260,7 +233,7 @@ function dashboard() {
       if (event.today_cost_cny != null) this.summary.today_cost_cny = event.today_cost_cny
       if (event.model && event.channel) {
         const row = this.status[event.model]?.find(row => row.channel === event.channel)
-        if (row) for (const key of ['state','disabled','cooldown','ttft','tps','success','sticky','fingerprint_status','last_fingerprint_at','tokenizer_delta','js_divergence','fail_reason','distribution','baseline_distribution','effective_cost_cny']) {
+        if (row) for (const key of ['state','disabled','cooldown','ttft','tps','success','sticky','fail_reason','effective_cost_cny']) {
           if (key in event) row[key] = event[key]
         }
       }
@@ -306,7 +279,6 @@ function dashboard() {
     label(c) { return c.state === 'open' ? 'Open · '+c.cooldown+'s' : {closed:'Healthy','half-open':'Half-Open',disabled:'Disabled'}[c.state] },
     number(v,d,s='') { return typeof v === 'number' ? v.toFixed(d)+s : '—' },
     time(v) { return v ? new Date(v).toLocaleTimeString() : '—' },
-    distribution(v) { return v == null ? '—' : typeof v === 'string' ? v : JSON.stringify(v) }
   }
 }
 </script>

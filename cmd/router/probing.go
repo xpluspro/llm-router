@@ -11,8 +11,7 @@ import (
 // probeConfig controls background probes. A nil global value preserves the
 // historical default (enabled); a provider pointer overrides the global value.
 type probeConfig struct {
-	ActiveHealthProbe      *bool `yaml:"active_health_probe"`
-	ActiveFingerprintProbe *bool `yaml:"active_fingerprint_probe"`
+	ActiveHealthProbe *bool `yaml:"active_health_probe"`
 }
 
 func (g *gateway) healthEnabled(p Provider) bool {
@@ -25,15 +24,6 @@ func (g *gateway) healthEnabled(p Provider) bool {
 	return true
 }
 
-func (g *gateway) fingerprintEnabled(p Provider) bool {
-	if p.ActiveFingerprintProbe != nil {
-		return *p.ActiveFingerprintProbe
-	}
-	if g.cfg.Routing.Probing.ActiveFingerprintProbe != nil {
-		return *g.cfg.Routing.Probing.ActiveFingerprintProbe
-	}
-	return true
-}
 
 // healthSweep advances expired circuits to half-open and makes one real,
 // provider-directed recovery attempt for each eligible model. Keeping the

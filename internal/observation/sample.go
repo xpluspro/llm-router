@@ -15,29 +15,15 @@ type JSON map[string]any
 // Sample is the aggregate observation for one provider response. A Sample is
 // deliberately small: Add counts text, and never stores the response itself.
 type Sample struct {
-	Model string
-
-	InputTokens         float64
-	OutputTokens        float64
-	ReasoningTokens     float64
-	CacheReadTokens     float64
-	CacheCreationTokens float64
-	ReasoningRatio      float64
-
-	// These are useful when a provider reports only cache state rather than
-	// token counts. They are populated by Add where the corresponding fields
-	// are present.
-	CacheHit bool
-	HasCache bool
+	InputTokens  float64
+	OutputTokens float64
 
 	// Add accepts an arbitrary chunk. The buffer is only used for incomplete
 	// SSE lines and is bounded so a malformed stream cannot grow memory.
-	pending           []byte
-	seenOutput        float64
-	seenReasoning     float64
-	hasOutputUsage    bool
-	hasReasoningUsage bool
-	billed            struct {
+	pending        []byte
+	seenOutput     float64
+	hasOutputUsage bool
+	billed         struct {
 		input, output, cached, created float64
 		hasInput, hasOutput            bool
 	}
@@ -136,30 +122,11 @@ func (s *Sample) observeJSON(j JSON) {
 			}
 		}
 	}
-	if model := stringValue(j, "model"); model != "" {
-		s.Model = model
-	}
-	// Responses and some vendor wrappers put model/usage below response or
-	// result. Walking objects also handles provider-specific nesting without
-	// depending on one protocol's schema.
-	s.walk(j, false)
-	s.ReasoningRatio = s.reasoningRatio()
+	s.walk(j)
 }
 
-func (s *Sample) walk(j JSON, inReasoning bool) {
-	eventReasoning := inReasoning
-	for _, key := range []string{"type", "event"} {
-		if name, ok := j[key].(string); ok && isReasoningKey(strings.ToLower(name)) {
-			eventReasoning = true
-		}
-	}
-	if model := stringValue(j, "model"); model != "" {
-		s.Model = model
-	}
+func (s *Sample) walk(j JSON) {
 	if usage, ok := j["usage"].(map[string]any); ok {
-		s.readUsage(usage)
-	}
-	if usage, ok := j["usage"].(JSON); ok {
 		s.readUsage(usage)
 	}
 	for k, v := range j {
@@ -169,28 +136,20 @@ func (s *Sample) walk(j JSON, inReasoning bool) {
 		}
 		switch x := v.(type) {
 		case map[string]any:
-			s.walk(x, eventReasoning || isReasoningKey(norm))
+			s.walk(x)
 		case JSON:
-			s.walk(x, eventReasoning || isReasoningKey(norm))
+			s.walk(x)
 		case []any:
 			for _, item := range x {
 				if obj, ok := item.(map[string]any); ok {
-					s.walk(obj, eventReasoning || isReasoningKey(norm))
+					s.walk(obj)
 				}
 			}
 		case string:
-			if norm == "type" || norm == "event" || norm == "model" {
-				continue
-			}
-			if (eventReasoning || isReasoningKey(norm)) && x != "" {
-				s.seenReasoning += estimateTokens(x)
-			} else if isOutputKey(norm) && x != "" {
+			if isOutputKey(norm) && x != "" {
 				s.seenOutput += estimateTokens(x)
 			}
 		}
-	}
-	if !s.hasReasoningUsage {
-		s.ReasoningTokens = s.seenReasoning
 	}
 	if !s.hasOutputUsage {
 		s.OutputTokens = s.seenOutput
@@ -212,32 +171,20 @@ func (s *Sample) readBilledUsage(u map[string]any) {
 			s.billed.hasOutput = true
 		case "cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cached_tokens":
 			s.billed.cached = n
-			s.CacheReadTokens = n
-			s.HasCache = true
-			s.CacheHit = n > 0
 		case "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens":
 			s.billed.created = n
-			s.CacheCreationTokens = n
-			s.HasCache = true
 		}
 	}
 	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
 		if d, ok := u[key].(map[string]any); ok {
 			if n, ok := number(d["cached_tokens"]); ok && n >= 0 {
 				s.billed.cached = n
-				s.CacheReadTokens = n
-				s.HasCache = true
-				s.CacheHit = n > 0
 			}
 			if n, ok := number(d["cache_creation_input_tokens"]); ok && n >= 0 {
 				s.billed.created = n
-				s.CacheCreationTokens = n
-				s.HasCache = true
 			}
 			if n, ok := number(d["cache_write_tokens"]); ok && n >= 0 {
 				s.billed.created = n
-				s.CacheCreationTokens = n
-				s.HasCache = true
 			}
 		}
 	}
@@ -249,7 +196,6 @@ func (s *Sample) readUsage(u map[string]any) {
 			s.readMetric(strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(k, "-", "_"), " ", "_")), v)
 		}
 	}
-	s.ReasoningRatio = s.reasoningRatio()
 }
 
 func (s *Sample) readMetric(k string, v float64) {
@@ -259,31 +205,7 @@ func (s *Sample) readMetric(k string, v float64) {
 	case "output_tokens", "completion_tokens", "candidates_token_count":
 		s.OutputTokens = v
 		s.hasOutputUsage = true
-	case "reasoning_tokens", "reasoning_token_count", "reasoning_output_tokens":
-		s.ReasoningTokens = v
-		s.hasReasoningUsage = true
-	case "cache_read_tokens", "cached_tokens", "cache_read_input_tokens", "prompt_cached_tokens":
-		s.CacheReadTokens = v
-		s.HasCache = true
-		s.CacheHit = v > 0
-	case "cache_creation_tokens", "cache_creation_input_tokens", "cache_write_tokens":
-		s.CacheCreationTokens = v
-		s.HasCache = true
 	}
-}
-
-func (s *Sample) reasoningRatio() float64 {
-	if s.ReasoningTokens <= 0 {
-		return 0
-	}
-	denom := s.OutputTokens + s.ReasoningTokens
-	if s.hasOutputUsage {
-		denom = s.OutputTokens
-	}
-	if denom <= 0 {
-		return 0
-	}
-	return s.ReasoningTokens / denom
 }
 
 func number(v any) (float64, bool) {
@@ -302,15 +224,6 @@ func number(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func stringValue(j JSON, key string) string {
-	v, _ := j[key].(string)
-	return v
-}
-
-func isReasoningKey(k string) bool {
-	return strings.Contains(k, "reasoning") || strings.Contains(k, "thinking") || k == "analysis"
 }
 
 func isOutputKey(k string) bool {

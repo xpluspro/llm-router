@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"gopkg.in/yaml.v3"
-	"llm-router/internal/fingerprint"
 	"math"
 	"net/url"
 	"os"
@@ -105,7 +104,6 @@ func addProvider(args []string, defaultPath string) error {
 	}
 	providers.Content = append(providers.Content, &node)
 	var cfg Config
-	cfg.Fingerprint = fingerprint.Defaults()
 	if err := root.Decode(&cfg); err != nil {
 		return err
 	}

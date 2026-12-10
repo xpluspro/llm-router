@@ -7,30 +7,27 @@ import (
 
 // in seconds, TPS in tokens per second, and Price in CNY per million tokens.
 type Candidate struct {
-	Name            string
-	Priority        int
-	TTFT, TPS       float64
-	Success         float64
-	Price           *float64
-	Fingerprint     string
-	Demoted, LowTPS bool
+	Name      string
+	Priority  int
+	TTFT, TPS float64
+	Success   float64
+	Price     *float64
+	LowTPS bool
 }
 
 type compare func(a, b Candidate) int
 
 type policy struct {
-	rejectSuspect bool
-	ignoreSticky  bool
-	fallback      func(Candidate) bool
-	order         func([]Candidate, float64) compare
+	ignoreSticky bool
+	fallback     func(Candidate) bool
+	order        func([]Candidate, float64) compare
 }
 
 var policies = map[string]policy{
 	"adaptive":        {fallback: func(c Candidate) bool { return c.LowTPS }, order: adaptiveOrder},
-	"quality_first":   {rejectSuspect: true, fallback: func(c Candidate) bool { return c.Fingerprint != "Verified" }, order: priorityOrder},
 	"speed_first":     {order: speedOrder},
 	"cost_first":      {fallback: func(c Candidate) bool { return c.Price == nil }, order: costOrder},
-	"strict_priority": {rejectSuspect: true, ignoreSticky: true, order: priorityOrder},
+	"strict_priority": {ignoreSticky: true, order: priorityOrder},
 }
 
 // Valid reports whether strategy is a canonical policy name.
@@ -47,19 +44,11 @@ func Rank(c []Candidate, strategy, sticky string, priceWeight float64) []Candida
 		p = policies["adaptive"]
 	}
 	out := slices.Clone(c)
-	if p.rejectSuspect {
-		out = slices.DeleteFunc(out, func(c Candidate) bool {
-			return c.Fingerprint == "Injected" || c.Fingerprint == "Degraded"
-		})
-	}
 	if len(out) < 2 {
 		return out
 	}
 	order := p.order(out, priceWeight)
 	slices.SortStableFunc(out, func(a, b Candidate) int {
-		if a.Demoted != b.Demoted {
-			return prefer(!a.Demoted)
-		}
 		if p.fallback != nil && p.fallback(a) != p.fallback(b) {
 			return prefer(!p.fallback(a))
 		}

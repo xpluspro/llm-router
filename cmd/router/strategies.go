@@ -23,7 +23,6 @@ type strategySummary struct {
 	Models           map[string]string `json:"model_strategies"`
 	Today            float64           `json:"today_cost_cny"`
 	HealthProbe      bool              `json:"active_health_probe"`
-	FingerprintProbe bool              `json:"active_fingerprint_probe"`
 	Effective        string            `json:"effective_strategy,omitempty"`
 }
 
@@ -83,7 +82,7 @@ func (g *gateway) strategySummary() strategySummary {
 	m := make(map[string]string, len(g.cfg.Routing.ModelStrategies)+len(g.modes.models))
 	maps.Copy(m, g.cfg.Routing.ModelStrategies)
 	maps.Copy(m, g.modes.models)
-	return strategySummary{Default: g.globalMode(), Models: m, Today: g.dailyCost, HealthProbe: g.healthEnabled(Provider{}), FingerprintProbe: g.fingerprintEnabled(Provider{})}
+	return strategySummary{Default: g.globalMode(), Models: m, Today: g.dailyCost, HealthProbe: g.healthEnabled(Provider{})}
 }
 func (g *gateway) setStrategy(w http.ResponseWriter, r *http.Request) {
 	if !g.authorizedAdmin(w, r) {
@@ -145,8 +144,7 @@ func (g *gateway) candidates(model, session, path, strategy string) []Provider {
 		if s.State == "open" && !now.Before(s.Until) {
 			s.State = "half-open"
 		}
-		f := s.Fingerprint.Status
-		if s.Disabled || s.State == "open" || s.State == "half-open" && s.ProbeInFlight || suspect(f) && g.cfg.Fingerprint.OnDegraded == "quarantine" {
+		if s.Disabled || s.State == "open" || s.State == "half-open" && s.ProbeInFlight {
 			s.mu.Unlock()
 			continue
 		}
@@ -160,8 +158,8 @@ func (g *gateway) candidates(model, session, path, strategy string) []Provider {
 			}
 			success = float64(n) / float64(len(s.Recent))
 		}
-		v := router.Candidate{Name: p.Name, Priority: p.Priority, Fingerprint: f, TTFT: s.TTFT, TPS: s.TPS, Success: success, LowTPS: s.TPS > 0 && s.TPS < g.cfg.Routing.MinTPS, Demoted: suspect(f) && g.cfg.Fingerprint.OnDegraded == "demote"}
-		trials[p.Name] = s.State == "half-open" && !g.healthEnabled(p) && !v.Demoted
+		v := router.Candidate{Name: p.Name, Priority: p.Priority, TTFT: s.TTFT, TPS: s.TPS, Success: success, LowTPS: s.TPS > 0 && s.TPS < g.cfg.Routing.MinTPS}
+		trials[p.Name] = s.State == "half-open" && !g.healthEnabled(p)
 		if binding.channel == p.Name && binding.strategy == strategy && now.Before(binding.expires) && s.State == "closed" {
 			sticky = p.Name
 		}
@@ -173,11 +171,10 @@ func (g *gateway) candidates(model, session, path, strategy string) []Provider {
 		providers[p.Name] = p
 	}
 	ranked := router.Rank(pool, strategy, sticky, g.cfg.Routing.PriceWeight)
-	// A fallback's sticky binding must not starve a passive recovery trial.
-	// Strict primary order and the quality policy's verified tier take precedence.
+	// A fallback's sticky binding must not starve a passive health recovery trial.
 	if strategy != "strict_priority" {
 		for i, v := range ranked {
-			if trials[v.Name] && (strategy != "quality_first" || ranked[0].Fingerprint != "Verified" || v.Fingerprint == "Verified") {
+			if trials[v.Name] {
 				copy(ranked[1:i+1], ranked[:i])
 				ranked[0] = v
 				break

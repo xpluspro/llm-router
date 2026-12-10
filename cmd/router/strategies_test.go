@@ -22,8 +22,7 @@ func TestProxyResolvesAllStrategyScopes(t *testing.T) {
 	fast.Name = "fast"
 	fast.Priority = 1
 	g := testGateway(t, primary, fast)
-	g.cfg.Routing.ModelStrategies = map[string]string{"m": "quality_first"}
-	g.state("m", "primary").Fingerprint.Status = "Verified"
+	g.cfg.Routing.ModelStrategies = map[string]string{"m": "adaptive"}
 	route := func(session, header, wantStrategy, wantChannel string) {
 		t.Helper()
 		a, b := g.state("m", "primary"), g.state("m", "fast")
@@ -39,9 +38,9 @@ func TestProxyResolvesAllStrategyScopes(t *testing.T) {
 			t.Fatalf("%d %+v", w.Code, last)
 		}
 	}
-	route("s", "", "quality_first", "primary")
+	route("s", "", "adaptive", "primary")
 	route("s", "speed_first", "speed_first", "fast")
-	route("s", "", "quality_first", "primary")
+	route("s", "", "adaptive", "primary")
 	set := func(scope, target, strategy string) {
 		t.Helper()
 		b, _ := json.Marshal(map[string]string{"scope": scope, "target": target, "strategy": strategy})
@@ -54,7 +53,7 @@ func TestProxyResolvesAllStrategyScopes(t *testing.T) {
 	set("session", "s", "speed_first")
 	route("s", "", "speed_first", "fast")
 	route("s", "strict_priority", "strict_priority", "primary")
-	route("other", "", "quality_first", "primary")
+	route("other", "", "adaptive", "primary")
 	set("model", "m", "strict_priority")
 	route("other", "", "strict_priority", "primary")
 	set("global", "", "cost_first")

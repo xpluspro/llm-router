@@ -2,10 +2,8 @@ package main
 
 import (
 	"io"
-	"llm-router/internal/fingerprint"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,13 +103,11 @@ func TestPassiveCooldownUsesOneRealRequestAndRetry(t *testing.T) {
 	defer good.Close()
 
 	healthDisabled := false
-	fingerprintDisabled := false
 	g := testGateway(t,
 		Provider{Name: "passive", Protocol: "openai", BaseURL: bad.URL, Priority: 10, Models: map[string]string{"m": "m"}},
 		Provider{Name: "backup", Protocol: "openai", BaseURL: good.URL, Priority: 1, Models: map[string]string{"m": "m"}},
 	)
 	g.cfg.Routing.Probing.ActiveHealthProbe = &healthDisabled
-	g.cfg.Routing.Probing.ActiveFingerprintProbe = &fingerprintDisabled
 	g.cfg.Routing.Circuit.Threshold = 5
 	g.cfg.Routing.Retries = 1
 	s := g.state("m", "passive")
@@ -140,25 +136,6 @@ func TestPassiveCooldownUsesOneRealRequestAndRetry(t *testing.T) {
 	}
 }
 
-func TestDisabledFingerprintScheduleDoesNotStartCheckWithEngine(t *testing.T) {
-	disabled := false
-	g := testGateway(t, Provider{Name: "passive", Protocol: "openai", ActiveFingerprintProbe: &disabled, Models: map[string]string{"m": "m"}})
-	cfg := fingerprint.Defaults()
-	cfg.BaselineFile = filepath.Join(t.TempDir(), "baselines.yaml")
-	var err error
-	g.engine, err = fingerprint.Open(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g.scheduleCheck("m", g.cfg.Providers[0])
-	s := g.state("m", "passive")
-	s.mu.Lock()
-	checking := s.Checking
-	s.mu.Unlock()
-	if checking {
-		t.Fatal("disabled fingerprint probe started an automatic check")
-	}
-}
 
 func TestPassiveRealSuccessRecoveryBypassesStickyFallback(t *testing.T) {
 	var primary, fallback atomic.Int32
@@ -176,13 +153,11 @@ func TestPassiveRealSuccessRecoveryBypassesStickyFallback(t *testing.T) {
 	defer fallbackUpstream.Close()
 
 	healthDisabled := false
-	fingerprintDisabled := false
 	g := testGateway(t,
 		Provider{Name: "primary", Protocol: "openai", BaseURL: primaryUpstream.URL, Priority: 10, Models: map[string]string{"m": "m"}},
 		Provider{Name: "fallback", Protocol: "openai", BaseURL: fallbackUpstream.URL, Priority: 1, Models: map[string]string{"m": "m"}},
 	)
 	g.cfg.Routing.Probing.ActiveHealthProbe = &healthDisabled
-	g.cfg.Routing.Probing.ActiveFingerprintProbe = &fingerprintDisabled
 	g.cfg.Routing.Circuit.Threshold = 2
 	g.cfg.Routing.Retries = 1
 
@@ -238,7 +213,7 @@ func TestHalfOpenReservationAllowsOneAttempt(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if g.reserve("m", "p", "adaptive") {
+			if g.reserve("m", "p") {
 				accepted.Add(1)
 			}
 		}()

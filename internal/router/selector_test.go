@@ -13,37 +13,25 @@ func names(c []Candidate) []string {
 }
 
 func TestValidCanonicalStrategies(t *testing.T) {
-	for _, strategy := range []string{"adaptive", "quality_first", "speed_first", "cost_first", "strict_priority"} {
+	for _, strategy := range []string{"adaptive", "speed_first", "cost_first", "strict_priority"} {
 		if !Valid(strategy) {
 			t.Errorf("Valid(%q)=false", strategy)
 		}
 	}
-	for _, strategy := range []string{"", "Adaptive", "quality-first", "unknown"} {
+	for _, strategy := range []string{"", "Adaptive", "unknown"} {
 		if Valid(strategy) {
 			t.Errorf("Valid(%q)=true", strategy)
 		}
 	}
 }
 
-func TestStrictPriorityRejectsSuspectAndIgnoresSticky(t *testing.T) {
+func TestStrictPriorityIgnoresSticky(t *testing.T) {
 	got := Rank([]Candidate{
-		{Name: "backup", Priority: 5, Fingerprint: "Verified"},
-		{Name: "primary", Priority: 10, Fingerprint: "Verified"},
-		{Name: "suspect", Priority: 100, Fingerprint: "Injected"},
+		{Name: "backup", Priority: 5},
+		{Name: "primary", Priority: 10},
 	}, "strict_priority", "backup", 0)
 	if want := []string{"primary", "backup"}; !equalStrings(names(got), want) {
 		t.Fatalf("strict order=%v want %v", names(got), want)
-	}
-}
-
-func TestQualityPrefersVerifiedAndNeverFallsBackToSuspect(t *testing.T) {
-	got := Rank([]Candidate{
-		{Name: "unknown", Priority: 100, TPS: 100, Fingerprint: "Unknown"},
-		{Name: "verified", Priority: 1, TPS: 1, Fingerprint: "Verified"},
-		{Name: "degraded", Priority: 1000, Fingerprint: "Degraded"},
-	}, "quality_first", "unknown", 1)
-	if want := []string{"verified", "unknown"}; !equalStrings(names(got), want) {
-		t.Fatalf("quality order=%v want %v", names(got), want)
 	}
 }
 
@@ -61,9 +49,8 @@ func TestCostPutsUnknownPriceLastAndStickyCannotBeatGate(t *testing.T) {
 	got := Rank([]Candidate{
 		{Name: "unknown", Priority: 100, Price: nil},
 		{Name: "cheap", Priority: 1, Price: price(1)},
-		{Name: "demoted", Priority: 1000, Price: price(.1), Demoted: true},
-	}, "cost_first", "demoted", 0)
-	if want := []string{"cheap", "unknown", "demoted"}; !equalStrings(names(got), want) {
+	}, "cost_first", "unknown", 0)
+	if want := []string{"cheap", "unknown"}; !equalStrings(names(got), want) {
 		t.Fatalf("cost order=%v want %v", names(got), want)
 	}
 }
