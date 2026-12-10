@@ -130,8 +130,13 @@ export function registerRouterExtension(host: HostApi, options: RouterPluginOpti
     client,
     providerName,
     controllers: new Set<AbortController>(),
+    normalStatus: undefined,
+    activeContext: undefined,
     stop: () => runtime.stopEvents(),
     stopEvents: () => {
+      runtime.activeContext?.ui?.setStatus?.(STATUS_KEY, undefined);
+      runtime.activeContext = undefined;
+      runtime.normalStatus = undefined;
       for (const controller of runtime.controllers) controller.abort();
       runtime.controllers.clear();
     },
@@ -139,6 +144,7 @@ export function registerRouterExtension(host: HostApi, options: RouterPluginOpti
       runtime.stopEvents();
       const sessionId = sessionIdFromContext(context);
       if (!sessionId) return;
+      runtime.activeContext = context;
       const controller = new AbortController();
       runtime.controllers.add(controller);
       void consumeEvents(runtime, context, sessionId, duration, controller).finally(() => runtime.controllers.delete(controller));
