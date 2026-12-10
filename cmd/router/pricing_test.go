@@ -136,8 +136,8 @@ func TestPricingBillsProtocolCacheUsageAndUnknownRates(t *testing.T) {
 			}
 		})
 	}
-	if g.quote("m", Provider{}) != nil {
-		t.Fatal("unknown recharge produced a quote")
+	if q := g.quote("m", Provider{}); q == nil || math.Abs(*q-90) > 1e-12 {
+		t.Fatal("expected standard price converted with shared exchange rate")
 	}
 	if g.estimate("m", Provider{RechargeRate: 7}, observation.Sample{}) != nil {
 		t.Fatal("missing usage produced a cost")

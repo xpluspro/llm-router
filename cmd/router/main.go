@@ -57,6 +57,7 @@ type Config struct {
 }
 
 type Provider struct {
+	PriceMultiplier        *float64                 `yaml:"price_multiplier,omitempty"`
 	RechargeRate           float64                  `yaml:"recharge_rate"`
 	ModelMultipliers       map[string]float64       `yaml:"model_multipliers"`
 	OutputMultipliers      map[string]float64       `yaml:"output_multipliers"`
@@ -166,6 +167,19 @@ func main() {
 	configDefault := "config.yaml"
 	if executable, err := os.Executable(); err == nil {
 		configDefault = filepath.Join(filepath.Dir(executable), "config.yaml")
+	}
+	if len(os.Args) > 1 && os.Args[1] == "provider" {
+		if len(os.Args) < 3 || os.Args[2] != "add" {
+			log.Fatal("usage: llm-router provider add [options]")
+		}
+		if err := addProvider(os.Args[3:], configDefault); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			log.Fatal(err)
+		}
+		fmt.Println("Provider added. Restart the router to load the configuration.")
+		return
 	}
 	configPath := flag.String("config", configDefault, "configuration file")
 	flag.Parse()

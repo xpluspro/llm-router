@@ -30,6 +30,7 @@ type ProviderPricing struct {
 // Config is the pricing section in the router configuration. BaseFile points
 // to pricing.yaml; the path is resolved relative to the router config file.
 type Config struct {
+	USDToCNY     float64                    `yaml:"usd_to_cny,omitempty" json:"usd_to_cny,omitempty"`
 	BaseFile     string                     `yaml:"base_file,omitempty" json:"base_file,omitempty"`
 	InputWeight  float64                    `yaml:"input_weight,omitempty" json:"input_weight,omitempty"`
 	OutputWeight float64                    `yaml:"output_weight,omitempty" json:"output_weight,omitempty"`
@@ -64,6 +65,9 @@ func copyM(in map[string]ModelPrice) map[string]ModelPrice {
 // Normalize copies all maps so a runtime snapshot can be read without locks.
 func Normalize(c Config) Config {
 	out := c
+	if out.USDToCNY == 0 {
+		out.USDToCNY = 7.2
+	}
 	out.Models = copyM(c.Models)
 	out.Providers = make(map[string]ProviderPricing, len(c.Providers))
 	for name, r := range out.Models {
@@ -88,6 +92,9 @@ func Normalize(c Config) Config {
 }
 
 func (c Config) Validate() error {
+	if !finite(c.USDToCNY) {
+		return fmt.Errorf("invalid pricing.usd_to_cny")
+	}
 	if !finite(c.InputWeight) || !finite(c.OutputWeight) {
 		return fmt.Errorf("pricing weights must be finite and non-negative")
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -59,6 +60,9 @@ func (g *gateway) initPricing(configPath string) error {
 		c.OutputWeight = .25
 	}
 	for _, p := range g.cfg.Providers {
+		if m := p.PriceMultiplier; m != nil && (*m < 0 || math.IsNaN(*m) || math.IsInf(*m, 0)) {
+			return fmt.Errorf("provider %q has invalid price_multiplier", p.Name)
+		}
 		base := pricing.ProviderPricing{RechargeRate: p.RechargeRate, ModelMultipliers: p.ModelMultipliers, OutputMultipliers: p.OutputMultipliers}
 		c.Providers[p.Name] = mergeProviderPricing(base, c.Providers[p.Name])
 	}
@@ -96,6 +100,9 @@ func mergeProviderPricing(base, override pricing.ProviderPricing) pricing.Provid
 func effectiveRate(c pricing.Config, model string, p Provider) (pricing.ModelPrice, float64, bool) {
 	r, ok := c.Models[model]
 	if !ok {
+		r, ok = c.Models[p.Models[model]]
+	}
+	if !ok {
 		return r, 0, false
 	}
 	pp := c.Providers[p.Name]
@@ -103,8 +110,11 @@ func effectiveRate(c pricing.Config, model string, p Provider) (pricing.ModelPri
 	if recharge == 0 {
 		recharge = p.RechargeRate
 	}
-	if recharge <= 0 {
-		return r, 0, false
+	if recharge == 0 {
+		recharge = c.USDToCNY
+	}
+	if p.PriceMultiplier != nil {
+		recharge *= *p.PriceMultiplier
 	}
 	m, ok := pp.ModelMultipliers[model]
 	if !ok {
@@ -327,6 +337,11 @@ func (g *gateway) fetchPricing(parent context.Context, p Provider, rawURL string
 }
 
 func (g *gateway) persistProviderConfig(name string, p pricing.ProviderPricing) error {
+	unlock, err := lockConfig(g.configPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	b, err := os.ReadFile(g.configPath)
 	if err != nil {
 		return err
@@ -365,7 +380,7 @@ func (g *gateway) persistProviderConfig(name string, p pricing.ProviderPricing) 
 		if err != nil {
 			return err
 		}
-		return atomicPricingWrite(g.configPath, out)
+		return atomicConfigWrite(g.configPath, out)
 	}
 	return fmt.Errorf("provider %q not found", name)
 }
@@ -395,7 +410,7 @@ func setYAMLMap(m *yaml.Node, key string, vals map[string]float64) {
 		setYAMLFloat(n, k, v)
 	}
 }
-func atomicPricingWrite(path string, b []byte) error {
+func atomicConfigWrite(path string, b []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".pricing-config-*.tmp")
 	if err != nil {
 		return err

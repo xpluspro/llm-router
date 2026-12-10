@@ -1,5 +1,27 @@
-# Official model prices in USD per million tokens.
-# Provider model_multipliers and output_multipliers live in config.yaml.
-input_weight: 0.75
-output_weight: 0.25
-models: {}
+# OpenAI Standard, short-context text rates in USD per million tokens.
+# Source: https://developers.openai.com/api/docs/pricing (2026-12-10).
+models:
+  gpt-6.2-astra: {input_usd: 8, output_usd: 40, cache_read_usd: 0.4}
+  gpt-6.2-sol: {input_usd: 2, output_usd: 10, cache_read_usd: 0.1}
+  gpt-6-astra: {input_usd: 10, output_usd: 50, cache_read_usd: 1}
+  gpt-6.1-sol: {input_usd: 2, output_usd: 10, cache_read_usd: 0.1}
+  gpt-6.1-terra: {input_usd: 1, output_usd: 5, cache_read_usd: 0.05}
+  gpt-6-luna: {input_usd: 0.1, output_usd: 0.5, cache_read_usd: 0.01}
+  gpt-6-sol: {input_usd: 2, output_usd: 10, cache_read_usd: 0.2}
+  gpt-5.6-sol: {input_usd: 5, output_usd: 30, cache_read_usd: 0.5}
+  gpt-5.6-terra: {input_usd: 2, output_usd: 12, cache_read_usd: 0.2}
+  gpt-5.6-luna: {input_usd: 0.2, output_usd: 1.2, cache_read_usd: 0.02}
+  gpt-5.5: {input_usd: 5, output_usd: 30, cache_read_usd: 0.5}
+  gpt-5.4: {input_usd: 2.5, output_usd: 15, cache_read_usd: 0.25}
+  gpt-5.4-mini: {input_usd: 0.75, output_usd: 4.5, cache_read_usd: 0.075}
+  gpt-5.4-nano: {input_usd: 0.2, output_usd: 1.25, cache_read_usd: 0.02}
+  gpt-5.2: {input_usd: 1.75, output_usd: 14, cache_read_usd: 0.175}
+  gpt-5.1: {input_usd: 1.25, output_usd: 10, cache_read_usd: 0.125}
+  gpt-5: {input_usd: 1.25, output_usd: 10, cache_read_usd: 0.125}
+  gpt-5-mini: {input_usd: 0.25, output_usd: 2, cache_read_usd: 0.025}
+  gpt-5-nano: {input_usd: 0.05, output_usd: 0.4, cache_read_usd: 0.005}
+  gpt-4.1: {input_usd: 2, output_usd: 8, cache_read_usd: 0.5}
+  gpt-4.1-mini: {input_usd: 0.4, output_usd: 1.6, cache_read_usd: 0.1}
+  gpt-4o: {input_usd: 2.5, output_usd: 10, cache_read_usd: 1.25}
+  gpt-4o-mini: {input_usd: 0.15, output_usd: 0.6, cache_read_usd: 0.075}
+  o3: {input_usd: 2, output_usd: 8, cache_read_usd: 0.5}

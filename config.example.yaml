@@ -18,6 +18,7 @@ routing:
     base_cooldown_sec: 60
 pricing:
   base_file: ./pricing.yaml
+  usd_to_cny: 7.2  # Shared estimate. Set your preferred exchange rate here.
   input_weight: 0.75
   output_weight: 0.25
 providers:
@@ -26,9 +27,7 @@ providers:
     base_url: "https://www.cctq.ai/v1"
     api_key: "${CCTQ_GPT_API_KEY}"
     priority: 10
-    # Set your actual CNY / USD-credit rate before enabling price estimates.
-    # recharge_rate: 1.8
-    # model_multipliers: {gpt-6.2-astra: 1.0}
+    price_multiplier: 1.0  # 1 = official price, 0.8 = 20% discount
     # active_health_probe: false
     # active_fingerprint_probe: false
     models:
@@ -38,6 +37,7 @@ providers:
     base_url: "https://www.micuapi.ai/v1"
     api_key: "${MICU_GPT_API_KEY}"
     priority: 5
+    price_multiplier: 1.0
     models:
       gpt-6.2-astra: "gpt-6.2-astra"
 
