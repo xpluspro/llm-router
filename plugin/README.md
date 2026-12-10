@@ -30,6 +30,8 @@ Autostart is opt-in. Starting the plugin never makes provider requests or finger
 
 The extension registers `/router` and `/router-status`, plus:
 
+- `/router mode STRATEGY` or `/router-mode STRATEGY` sets the persistent strategy override for the active native session.
+
 - `/router-pin MODEL CHANNEL`
 - `/router-unpin MODEL`
 - `/router-disable MODEL CHANNEL`

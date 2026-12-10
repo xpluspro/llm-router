@@ -1,0 +1,289 @@
+// Package pricing contains official model prices and provider adjustments.
+package pricing
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// ModelPrice is expressed in USD per one million tokens.
+type ModelPrice struct {
+	Input      float64 `yaml:"input_usd" json:"input_usd"`
+	Output     float64 `yaml:"output_usd" json:"output_usd"`
+	CacheRead  float64 `yaml:"cache_read_usd,omitempty" json:"cache_read_usd,omitempty"`
+	CacheWrite float64 `yaml:"cache_write_usd,omitempty" json:"cache_write_usd,omitempty"`
+}
+
+// Rate is retained as an alias for callers that use the generic pricing name.
+type Rate = ModelPrice
+
+// ProviderPricing contains the provider-specific recharge and model ratios.
+type ProviderPricing struct {
+	RechargeRate      float64            `yaml:"recharge_rate,omitempty" json:"recharge_rate,omitempty"`
+	ModelMultipliers  map[string]float64 `yaml:"model_multipliers,omitempty" json:"model_multipliers,omitempty"`
+	OutputMultipliers map[string]float64 `yaml:"output_multipliers,omitempty" json:"output_multipliers,omitempty"`
+}
+
+// Config is the pricing section in the router configuration. BaseFile points
+// to pricing.yaml; the path is resolved relative to the router config file.
+type Config struct {
+	BaseFile     string                     `yaml:"base_file,omitempty" json:"base_file,omitempty"`
+	InputWeight  float64                    `yaml:"input_weight,omitempty" json:"input_weight,omitempty"`
+	OutputWeight float64                    `yaml:"output_weight,omitempty" json:"output_weight,omitempty"`
+	Models       map[string]ModelPrice      `yaml:"models,omitempty" json:"models,omitempty"`
+	Providers    map[string]ProviderPricing `yaml:"providers,omitempty" json:"providers,omitempty"`
+}
+
+// Change describes a provider ratio changed by an import.
+type Change struct {
+	Model        string   `json:"model"`
+	Before       *float64 `json:"before,omitempty"`
+	After        float64  `json:"after"`
+	OutputBefore *float64 `json:"output_before,omitempty"`
+	OutputAfter  float64  `json:"output_after"`
+}
+
+func copyF(in map[string]float64) map[string]float64 {
+	out := make(map[string]float64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+func copyM(in map[string]ModelPrice) map[string]ModelPrice {
+	out := make(map[string]ModelPrice, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// Normalize copies all maps so a runtime snapshot can be read without locks.
+func Normalize(c Config) Config {
+	out := c
+	out.Models = copyM(c.Models)
+	out.Providers = make(map[string]ProviderPricing, len(c.Providers))
+	for name, r := range out.Models {
+		if r.CacheRead == 0 {
+			r.CacheRead = r.Input * .1
+		}
+		out.Models[name] = r
+	}
+	for k, v := range c.Providers {
+		out.Providers[k] = ProviderPricing{RechargeRate: v.RechargeRate, ModelMultipliers: copyF(v.ModelMultipliers), OutputMultipliers: copyF(v.OutputMultipliers)}
+	}
+	if out.InputWeight == 0 && out.OutputWeight == 0 {
+		out.InputWeight = .75
+		out.OutputWeight = .25
+	}
+	sum := out.InputWeight + out.OutputWeight
+	if sum > 0 {
+		out.InputWeight /= sum
+		out.OutputWeight /= sum
+	}
+	return out
+}
+
+func (c Config) Validate() error {
+	if !finite(c.InputWeight) || !finite(c.OutputWeight) {
+		return fmt.Errorf("pricing weights must be finite and non-negative")
+	}
+	for model, r := range c.Models {
+		if !finite(r.Input) || !finite(r.Output) || !finite(r.CacheRead) || !finite(r.CacheWrite) {
+			return fmt.Errorf("invalid pricing for model %q", model)
+		}
+	}
+	for provider, p := range c.Providers {
+		if p.RechargeRate < 0 || math.IsNaN(p.RechargeRate) || math.IsInf(p.RechargeRate, 0) {
+			return fmt.Errorf("invalid recharge_rate for provider %q", provider)
+		}
+		for model, m := range p.ModelMultipliers {
+			if m < 0 || !finite(m) {
+				return fmt.Errorf("invalid multiplier %s/%s", provider, model)
+			}
+		}
+		for model, m := range p.OutputMultipliers {
+			if m < 0 || !finite(m) {
+				return fmt.Errorf("invalid output multiplier %s/%s", provider, model)
+			}
+		}
+	}
+	return nil
+}
+func finite(v float64) bool { return v >= 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// Decode imports normalized rows as well as One API/New API model_ratio rows.
+// One API ratios are USD2/M: model_ratio*2 is USD/M input, and completion_ratio
+// is applied to output. Quota, group, and unrelated rate rows are ignored.
+func Decode(raw []byte, base map[string]ModelPrice) (ProviderPricing, []Change, error) {
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return ProviderPricing{}, nil, fmt.Errorf("pricing JSON: %w", err)
+	}
+	imported := ProviderPricing{ModelMultipliers: map[string]float64{}, OutputMultipliers: map[string]float64{}}
+	ratios := map[string]ratio{}
+	walk(root, "", ratios)
+	changes := make([]Change, 0, len(ratios))
+	for model, v := range ratios {
+		b, ok := base[model]
+		if !ok || b.Input <= 0 {
+			continue
+		}
+		if !finite(v.Model) || v.HasCompletion && !finite(v.Completion) {
+			return ProviderPricing{}, nil, fmt.Errorf("invalid pricing ratio for model %q", model)
+		}
+		scale := v.Scale
+		if scale == 0 {
+			scale = 1
+		}
+		in := v.Model * scale / b.Input
+		out := in
+		if b.Output > 0 {
+			out = v.Model * scale / b.Output
+		}
+		if v.HasCompletion {
+			out *= v.Completion
+		}
+		imported.ModelMultipliers[model] = in
+		imported.OutputMultipliers[model] = out
+		changes = append(changes, Change{Model: model, After: in, OutputAfter: out})
+	}
+	if len(changes) == 0 {
+		return ProviderPricing{}, nil, fmt.Errorf("pricing JSON contains no models matching pricing.yaml")
+	}
+	return imported, changes, nil
+}
+
+type ratio struct {
+	Model, Completion, Scale float64
+	HasCompletion            bool
+}
+
+func walk(v any, inherited string, out map[string]ratio) {
+	switch x := v.(type) {
+	case []any:
+		for _, z := range x {
+			walk(z, inherited, out)
+		}
+	case map[string]any:
+		model := inherited
+		for _, k := range []string{"model", "model_name", "modelName", "name", "id"} {
+			if s, ok := x[k].(string); ok && s != "" {
+				model = s
+				break
+			}
+		}
+		if quota, ok := num(x, "quota_type"); ok && quota != 0 {
+			return
+		}
+		if model == "" {
+			if ratios, ok := x["model_ratio"].(map[string]any); ok {
+				for name, value := range ratios {
+					m, yes := number(value)
+					if !yes {
+						continue
+					}
+					r := ratio{Model: m, Scale: 2}
+					if cr, ok := x["completion_ratio"].(map[string]any); ok {
+						if n, yes := number(cr[name]); yes {
+							r.Completion = n
+							r.HasCompletion = true
+						}
+					}
+					out[name] = r
+				}
+				return
+			}
+		}
+		if model != "" {
+			if m, ok := num(x, "model_ratio", "modelRatio"); ok {
+				r := ratio{Model: m, Scale: 2}
+				if c, yes := num(x, "completion_ratio", "completionRatio"); yes {
+					r.Completion = c
+					r.HasCompletion = true
+				}
+				out[model] = r
+				return
+			}
+			if p, ok := price(x); ok {
+				out[model] = ratio{Model: p, Scale: 1}
+				return
+			}
+		}
+		for k, z := range x {
+			if k == "model" || k == "model_name" || k == "modelName" || k == "name" || k == "id" {
+				continue
+			}
+			child := model
+			if child == "" || k == "data" || k == "models" || k == "list" || k == "pricing" || k == "model_ratio" {
+				child = k
+				if k == "data" || k == "models" || k == "list" || k == "pricing" || k == "model_ratio" {
+					child = ""
+				}
+			}
+			walk(z, child, out)
+		}
+	}
+}
+func price(x map[string]any) (float64, bool) {
+	for _, k := range []string{"input", "input_price", "input_cost_per_million", "prompt", "prompt_price"} {
+		if n, ok := num(x, k); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+func num(m map[string]any, keys ...string) (float64, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			switch n := v.(type) {
+			case float64:
+				return n, true
+			case json.Number:
+				f, e := n.Float64()
+				return f, e == nil
+			case string:
+				f, e := strconv.ParseFloat(strings.TrimSpace(n), 64)
+				return f, e == nil
+			}
+		}
+	}
+	return 0, false
+}
+func number(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case json.Number:
+		f, e := n.Float64()
+		return f, e == nil
+	case string:
+		f, e := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f, e == nil
+	}
+	return 0, false
+}
+
+// Changes compares provider multipliers. It is kept separate for previews.
+func Changes(before, after ProviderPricing) []Change {
+	out := []Change{}
+	for m, v := range after.ModelMultipliers {
+		ov, ok := before.ModelMultipliers[m]
+		oo := after.OutputMultipliers[m]
+		ob := before.OutputMultipliers[m]
+		if !ok || ov != v || ob != oo {
+			ch := Change{Model: m, After: v, OutputAfter: oo}
+			if ok {
+				ch.Before = &ov
+			}
+			if _, ok := before.OutputMultipliers[m]; ok {
+				ch.OutputBefore = &ob
+			}
+			out = append(out, ch)
+		}
+	}
+	return out
+}

@@ -2,6 +2,10 @@ server:
   listen: "127.0.0.1:8080"
   api_key: ""
 routing:
+  default_strategy: adaptive
+  probing:
+    active_health_probe: true
+    active_fingerprint_probe: true
   ttft_timeout_sec: 30
   stream_idle_timeout_sec: 60
   max_retries: 2
@@ -10,6 +14,10 @@ routing:
   circuit_breaker:
     failure_threshold: 2
     base_cooldown_sec: 60
+pricing:
+  base_file: ./pricing.yaml
+  input_weight: 0.75
+  output_weight: 0.25
 providers:
   - name: "cctq"
     protocol: "openai"

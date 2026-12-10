@@ -16,11 +16,11 @@ import (
 
 func suspect(status string) bool { return status == "Injected" || status == "Degraded" }
 
-func (g *gateway) reserve(model, channel string) bool {
+func (g *gateway) reserve(model, channel, strategy string) bool {
 	s := g.state(model, channel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.Disabled || s.State == "open" || (suspect(s.Fingerprint.Status) && g.cfg.Fingerprint.OnDegraded == "quarantine") {
+	if s.Disabled || s.State == "open" || (suspect(s.Fingerprint.Status) && (g.cfg.Fingerprint.OnDegraded == "quarantine" || strategy == "quality_first" || strategy == "strict_priority")) {
 		return false
 	}
 	if s.State == "half-open" {
@@ -57,7 +57,7 @@ func (g *gateway) publishRoute(model, channel, session string, out *result) {
 	s.mu.Lock()
 	status := s.Fingerprint.Status
 	s.mu.Unlock()
-	g.events.Publish(map[string]any{"type": "route", "model": model, "channel": channel, "session_id": session, "ttft": out.ttft, "tps": out.tps, "fingerprint_status": status})
+	g.events.Publish(map[string]any{"type": "route", "model": model, "channel": channel, "session_id": session, "strategy": out.strategy, "effective_cost_cny": g.quote(model, g.provider(channel)), "ttft": out.ttft, "tps": out.tps, "fingerprint_status": status})
 }
 
 func (g *gateway) observe(model string, p Provider, session string, out *result) {
@@ -94,6 +94,9 @@ func (g *gateway) fingerprintLoop() {
 
 // A provider outage or a burst of anomalous completions should start only one sampling run.
 func (g *gateway) scheduleCheck(model string, p Provider) {
+	if !g.fingerprintEnabled(p) {
+		return
+	}
 	s := g.state(model, p.Name)
 	s.mu.Lock()
 	if s.Checking || s.Disabled || time.Now().Before(s.NextCheck) {

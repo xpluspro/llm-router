@@ -24,23 +24,30 @@ import (
 	"llm-router/internal/admin"
 	"llm-router/internal/fingerprint"
 	"llm-router/internal/observation"
+	"llm-router/internal/pricing"
+	"llm-router/internal/router"
 	routerui "llm-router/ui"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
+	Pricing     pricing.Config     `yaml:"pricing"`
 	Fingerprint fingerprint.Config `yaml:"fingerprint"`
 	Server      struct {
 		Listen string `yaml:"listen"`
 		APIKey string `yaml:"api_key"`
 	} `yaml:"server"`
 	Routing struct {
-		TTFT              int     `yaml:"ttft_timeout_sec"`
-		StreamIdleTimeout int     `yaml:"stream_idle_timeout_sec"`
-		Retries           int     `yaml:"max_retries"`
-		StickyTTL         int     `yaml:"sticky_ttl_min"`
-		MinTPS            float64 `yaml:"min_tps_threshold"`
+		TTFT              int               `yaml:"ttft_timeout_sec"`
+		DefaultStrategy   string            `yaml:"default_strategy"`
+		ModelStrategies   map[string]string `yaml:"model_strategies"`
+		PriceWeight       float64           `yaml:"price_weight"`
+		Probing           probeConfig       `yaml:"probing"`
+		StreamIdleTimeout int               `yaml:"stream_idle_timeout_sec"`
+		Retries           int               `yaml:"max_retries"`
+		StickyTTL         int               `yaml:"sticky_ttl_min"`
+		MinTPS            float64           `yaml:"min_tps_threshold"`
 		Circuit           struct {
 			Threshold int `yaml:"failure_threshold"`
 			Cooldown  int `yaml:"base_cooldown_sec"`
@@ -50,16 +57,21 @@ type Config struct {
 }
 
 type Provider struct {
-	Name              string                   `yaml:"name"`
-	Protocol          string                   `yaml:"protocol"`
-	FingerprintAPI    string                   `yaml:"fingerprint_api"`
-	BaseURL           string                   `yaml:"base_url"`
-	APIKey            string                   `yaml:"api_key"`
-	Priority          int                      `yaml:"priority"`
-	TTFT              *int                     `yaml:"ttft_timeout_sec"`
-	StreamIdleTimeout *int                     `yaml:"stream_idle_timeout_sec"`
-	Models            map[string]string        `yaml:"models"`
-	ModelOverrides    map[string]ModelOverride `yaml:"model_overrides"`
+	RechargeRate           float64                  `yaml:"recharge_rate"`
+	ModelMultipliers       map[string]float64       `yaml:"model_multipliers"`
+	OutputMultipliers      map[string]float64       `yaml:"output_multipliers"`
+	ActiveHealthProbe      *bool                    `yaml:"active_health_probe"`
+	ActiveFingerprintProbe *bool                    `yaml:"active_fingerprint_probe"`
+	Name                   string                   `yaml:"name"`
+	Protocol               string                   `yaml:"protocol"`
+	FingerprintAPI         string                   `yaml:"fingerprint_api"`
+	BaseURL                string                   `yaml:"base_url"`
+	APIKey                 string                   `yaml:"api_key"`
+	Priority               int                      `yaml:"priority"`
+	TTFT                   *int                     `yaml:"ttft_timeout_sec"`
+	StreamIdleTimeout      *int                     `yaml:"stream_idle_timeout_sec"`
+	Models                 map[string]string        `yaml:"models"`
+	ModelOverrides         map[string]ModelOverride `yaml:"model_overrides"`
 }
 type ModelOverride struct {
 	TTFT              *int `yaml:"ttft_timeout_sec"`
@@ -84,17 +96,25 @@ type stats struct {
 }
 type entry struct {
 	fingerprint.Result
-	Model    string  `json:"model"`
-	Channel  string  `json:"channel"`
-	State    string  `json:"state"`
-	Disabled bool    `json:"disabled"`
-	Cooldown int     `json:"cooldown"`
-	TTFT     float64 `json:"ttft"`
-	TPS      float64 `json:"tps"`
-	Success  float64 `json:"success"`
-	Sticky   int     `json:"sticky"`
+	DefaultStrategy  string   `json:"default_strategy"`
+	ModelStrategy    string   `json:"model_strategy"`
+	Price            *float64 `json:"effective_cost_cny"`
+	HealthProbe      bool     `json:"active_health_probe"`
+	FingerprintProbe bool     `json:"active_fingerprint_probe"`
+	Today            float64  `json:"today_cost_cny"`
+	Model            string   `json:"model"`
+	Channel          string   `json:"channel"`
+	State            string   `json:"state"`
+	Disabled         bool     `json:"disabled"`
+	Cooldown         int      `json:"cooldown"`
+	TTFT             float64  `json:"ttft"`
+	TPS              float64  `json:"tps"`
+	Success          float64  `json:"success"`
+	Sticky           int      `json:"sticky"`
 }
 type record struct {
+	Cost     *float64  `json:"estimated_cost_cny"`
+	Strategy string    `json:"strategy"`
 	Time     time.Time `json:"time"`
 	Model    string    `json:"model"`
 	Channel  string    `json:"channel"`
@@ -107,6 +127,10 @@ type record struct {
 	Error    string    `json:"error,omitempty"`
 }
 type gateway struct {
+	pricingState
+	modes       strategyState
+	costDate    string
+	dailyCost   float64
 	engine      *fingerprint.Engine
 	events      admin.Broker
 	pins        map[string]string
@@ -132,9 +156,10 @@ func (g *gateway) state(model, channel string) *stats {
 }
 
 type stickyItem struct {
-	channel string
-	expires time.Time
-	touched time.Time
+	channel  string
+	strategy string
+	expires  time.Time
+	touched  time.Time
 }
 
 func main() {
@@ -167,6 +192,9 @@ func main() {
 		log.Fatal(err)
 	}
 	g := &gateway{cfg: cfg, client: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 64, IdleConnTimeout: 90 * time.Second}}, states: map[string]*stats{}, sticky: map[string]stickyItem{}, logs: make([]record, 100), ui: ui}
+	if err := g.initPricing(*configPath); err != nil {
+		log.Fatal(err)
+	}
 	if cfg.Fingerprint.Enabled {
 		if !filepath.IsAbs(cfg.Fingerprint.BaselineFile) {
 			cfg.Fingerprint.BaselineFile = filepath.Join(filepath.Dir(*configPath), cfg.Fingerprint.BaselineFile)
@@ -184,6 +212,8 @@ func main() {
 	mux.HandleFunc("/v1/responses", g.proxy)
 	mux.HandleFunc("/v1/messages", g.proxy)
 	mux.HandleFunc("/api/status", g.status)
+	mux.HandleFunc("POST /api/strategy", g.setStrategy)
+	mux.HandleFunc("POST /api/pricing/import", g.importPricing)
 	mux.HandleFunc("/api/logs", g.getLogs)
 	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
 		if g.authorized(w, r) {
@@ -197,6 +227,9 @@ func main() {
 	log.Fatal(http.ListenAndServe(cfg.Server.Listen, mux))
 }
 func (c *Config) defaults() {
+	if c.Routing.DefaultStrategy == "" {
+		c.Routing.DefaultStrategy = "adaptive"
+	}
 	if c.Server.Listen == "" {
 		c.Server.Listen = "127.0.0.1:8080"
 	}
@@ -223,6 +256,9 @@ func (c *Config) defaults() {
 	}
 }
 func (c Config) validate() error {
+	if err := c.validateStrategies(); err != nil {
+		return err
+	}
 	if c.Fingerprint.Enabled {
 		if err := c.Fingerprint.Validate(); err != nil {
 			return err
@@ -346,20 +382,26 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	g.lastTraffic = start
 	g.mu.Unlock()
-	candidates := g.candidates(req.Model, session, r.URL.Path)
+	strategy := g.resolveStrategy(req.Model, r.Header.Get("X-Session-Id"), r.Header.Get("X-Router-Strategy"))
+	if !router.Valid(strategy) {
+		http.Error(w, "invalid X-Router-Strategy", 400)
+		return
+	}
+	candidates := g.candidates(req.Model, session, r.URL.Path, strategy)
 	trace := []string{}
 	retried := 0
 	var final *result
 	previous, failure := "", ""
 	for _, p := range candidates {
-		if !g.reserve(req.Model, p.Name) {
+		if !g.reserve(req.Model, p.Name, strategy) {
 			continue
 		}
 		if previous != "" {
 			retried++
 			g.events.Publish(map[string]any{"type": "retry", "model": req.Model, "channel": p.Name, "from": previous, "reason": failure, "session_id": r.Header.Get("X-Session-Id")})
 		}
-		out := g.call(r.Context(), w, r, p, req.Model, body, req.Stream)
+		out := g.call(context.WithValue(r.Context(), strategyKey{}, strategy), w, r, p, req.Model, body, req.Stream)
+		out.strategy = strategy
 		trace = append(trace, p.Name+"("+out.reason+")")
 		g.finish(req.Model, p.Name, out.ok, out.status, out.ttft, out.tps)
 		if r.Context().Err() == nil && out.ok {
@@ -369,7 +411,7 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		if out.ok || out.committed {
 			final = out
 			if out.ok {
-				g.bind(session, req.Model, p.Name)
+				g.bind(session, req.Model, p.Name, strategy)
 				g.publishRoute(req.Model, p.Name, r.Header.Get("X-Session-Id"), out)
 			}
 			break
@@ -388,7 +430,7 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		if len(trace) > 0 {
 			msg = strings.Join(trace, " -> ")
 		}
-		g.addLog(record{Time: time.Now(), Model: req.Model, Retries: retried, Trace: trace, Duration: time.Since(start).Seconds(), Status: status, Error: msg})
+		g.addLog(record{Strategy: strategy, Time: time.Now(), Model: req.Model, Retries: retried, Trace: trace, Duration: time.Since(start).Seconds(), Status: status, Error: msg})
 		http.Error(w, msg, status)
 		return
 	}
@@ -396,10 +438,11 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 	if final.committed && !final.ok {
 		logStatus = 598
 	}
-	g.addLog(record{Time: time.Now(), Model: req.Model, Channel: final.channel, Retries: retried, Trace: trace, TTFT: final.ttft, TPS: final.tps, Duration: time.Since(start).Seconds(), Status: logStatus, Error: final.reason})
+	g.addLog(record{Strategy: strategy, Cost: g.estimate(req.Model, g.provider(final.channel), final.sample), Time: time.Now(), Model: req.Model, Channel: final.channel, Retries: retried, Trace: trace, TTFT: final.ttft, TPS: final.tps, Duration: time.Since(start).Seconds(), Status: logStatus, Error: final.reason})
 }
 
 type result struct {
+	strategy        string
 	sample          observation.Sample
 	ok              bool
 	committed       bool
@@ -408,76 +451,6 @@ type result struct {
 	ttft, tps       float64
 }
 
-func (g *gateway) candidates(model, session, requestPath string) []Provider {
-	g.mu.Lock()
-	pin := g.pins[session+"\x00"+model]
-	g.mu.Unlock()
-	demoted := map[string]bool{}
-	var list []Provider
-	for _, p := range g.cfg.Providers {
-		if pin != "" && pin != p.Name {
-			continue
-		}
-		if requestPath == "/v1/responses" && p.Protocol != "openai" {
-			continue
-		}
-		if requestPath == "/v1/messages" && p.Protocol != "anthropic" {
-			continue
-		}
-		if requestPath == "/v1/chat/completions" && p.Protocol != "openai" {
-			continue
-		}
-		if _, ok := p.Models[model]; !ok {
-			continue
-		}
-		s := g.state(model, p.Name)
-		s.mu.Lock()
-		if s.State == "open" && time.Now().After(s.Until) {
-			s.State = "half-open"
-		}
-		available := !s.Disabled && s.State != "open" && (!s.ProbeInFlight || s.State != "half-open")
-		if suspect(s.Fingerprint.Status) {
-			if g.cfg.Fingerprint.OnDegraded == "quarantine" {
-				available = false
-			}
-			demoted[p.Name] = g.cfg.Fingerprint.OnDegraded == "demote"
-		}
-		low := s.TPS > 0 && s.TPS < g.cfg.Routing.MinTPS
-		s.mu.Unlock()
-		if available {
-			p2 := p
-			if low {
-				p2.Priority -= 100000
-			}
-			list = append(list, p2)
-		}
-	}
-	g.mu.Lock()
-	stickyKey := session + "\x00" + model
-	sticky := g.sticky[stickyKey]
-	if sticky.channel != "" && time.Now().Before(sticky.expires) {
-		sticky.touched = time.Now()
-		g.sticky[stickyKey] = sticky
-	}
-	g.mu.Unlock()
-	sort.SliceStable(list, func(i, j int) bool { return list[i].Priority > list[j].Priority })
-	if sticky.channel != "" && time.Now().Before(sticky.expires) {
-		s := g.state(model, sticky.channel)
-		s.mu.Lock()
-		healthy := s.State == "closed" && !s.Disabled
-		s.mu.Unlock()
-		if healthy {
-			for i, p := range list {
-				if p.Name == sticky.channel {
-					list = append([]Provider{p}, append(list[:i], list[i+1:]...)...)
-					break
-				}
-			}
-		}
-	}
-	sort.SliceStable(list, func(i, j int) bool { return !demoted[list[i].Name] && demoted[list[j].Name] })
-	return list
-}
 func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *http.Request, p Provider, logical string, body []byte, stream bool) *result {
 	started := time.Now()
 	out := &result{channel: p.Name}
@@ -496,6 +469,9 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 	}
 	isResponses := original.URL.Path == "/v1/responses"
 	ttftTimeout, idleTimeout := g.timeouts(p, logical)
+	if parent.Value(strategyKey{}) == "speed_first" {
+		ttftTimeout = ttftTimeout * 3 / 5
+	}
 	ctx, cancel := context.WithCancel(parent)
 	if !stream {
 		cancel()
@@ -563,9 +539,7 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			out.reason = "upstream error JSON"
 			return out
 		}
-		if g.engine != nil {
-			out.sample.Add(b)
-		}
+		out.sample.Add(b)
 		copyResponseHeaders(w, resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(b)
@@ -613,9 +587,7 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			buffered.WriteString(lr.line)
 			if strings.HasPrefix(lr.line, "data:") {
 				data := strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))
-				if g.engine != nil {
-					out.sample.Add([]byte(data))
-				}
+				out.sample.Add([]byte(data))
 				if data != "[DONE]" {
 					if upstreamSSEError(data) {
 						out.reason = "upstream error event"
@@ -684,7 +656,7 @@ func (g *gateway) call(parent context.Context, w http.ResponseWriter, original *
 			}
 			idle.Reset(idleTimeout)
 			if lr.line != "" {
-				if g.engine != nil && strings.HasPrefix(lr.line, "data:") {
+				if strings.HasPrefix(lr.line, "data:") {
 					out.sample.Add([]byte(strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))))
 				}
 				if strings.HasPrefix(lr.line, "data:") && upstreamSSEError(strings.TrimSpace(strings.TrimPrefix(lr.line, "data:"))) {
@@ -825,6 +797,9 @@ func writeStreamError(w http.ResponseWriter, protocol string, responses bool, fl
 }
 func copyRequestHeaders(dst, src http.Header) {
 	for k, v := range src {
+		if strings.EqualFold(k, "X-Router-Strategy") {
+			continue
+		}
 		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Connection") {
 			continue
 		}
@@ -880,7 +855,7 @@ func sessionKey(r *http.Request, b []byte, req struct {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
-func (g *gateway) bind(session, model, channel string) {
+func (g *gateway) bind(session, model, channel string, strategy string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	key := session + "\x00" + model
@@ -894,7 +869,7 @@ func (g *gateway) bind(session, model, channel string) {
 		delete(g.sticky, oldest)
 	}
 	now := time.Now()
-	g.sticky[key] = stickyItem{channel, now.Add(time.Duration(g.cfg.Routing.StickyTTL) * time.Minute), now}
+	g.sticky[key] = stickyItem{channel: channel, strategy: strategy, expires: now.Add(time.Duration(g.cfg.Routing.StickyTTL) * time.Minute), touched: now}
 }
 func (g *gateway) finish(model, channel string, ok bool, status int, ttft, tps float64) {
 	s := g.state(model, channel)
@@ -931,7 +906,7 @@ func (g *gateway) finish(model, channel string, ok bool, status int, ttft, tps f
 		s.Opens = 0
 	} else {
 		s.Failures++
-		if s.Failures >= g.cfg.Routing.Circuit.Threshold || status == 401 || status == 403 || status == 429 {
+		if oldState == "half-open" || s.Failures >= g.cfg.Routing.Circuit.Threshold || status == 401 || status == 403 || status == 429 {
 			s.State = "open"
 			s.Opens++
 			cool := g.cfg.Routing.Circuit.Cooldown
@@ -947,6 +922,12 @@ func (g *gateway) finish(model, channel string, ok bool, status int, ttft, tps f
 }
 func (g *gateway) status(w http.ResponseWriter, r *http.Request) {
 	if !g.authorized(w, r) {
+		return
+	}
+	summary := g.strategySummary()
+	if r.URL.Query().Get("summary") == "1" {
+		summary.Effective = g.resolveStrategy(r.URL.Query().Get("model"), r.URL.Query().Get("session_id"), "")
+		jsonResponse(w, 200, summary)
 		return
 	}
 	out := map[string][]entry{}
@@ -971,6 +952,13 @@ func (g *gateway) status(w http.ResponseWriter, r *http.Request) {
 			e := entry{Model: model, Channel: p.Name, State: state, Disabled: s.Disabled, Cooldown: remain, TTFT: s.TTFT, TPS: s.TPS, Success: float64(success) / float64(max(1, len(s.Recent))), Sticky: s.Sticky}
 			e.Result = s.Fingerprint
 			s.mu.Unlock()
+			e.DefaultStrategy = summary.Default
+			e.ModelStrategy = summary.Models[model]
+			if e.ModelStrategy == "" {
+				e.ModelStrategy = summary.Default
+			}
+			e.HealthProbe, e.FingerprintProbe = g.healthEnabled(p), g.fingerprintEnabled(p)
+			e.Price, e.Today = g.quote(model, p), summary.Today
 			out[model] = append(out[model], e)
 		}
 	}
@@ -1014,6 +1002,10 @@ func (g *gateway) getLogs(w http.ResponseWriter, r *http.Request) {
 func (g *gateway) addLog(v record) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.rollCostDay(time.Now())
+	if v.Cost != nil {
+		g.dailyCost += *v.Cost
+	}
 	g.logs[g.index] = v
 	g.index = (g.index + 1) % len(g.logs)
 	g.events.Publish(map[string]any{"type": "update", "model": v.Model})
@@ -1118,31 +1110,8 @@ func (g *gateway) authorizedAdmin(w http.ResponseWriter, r *http.Request) bool {
 func (g *gateway) probeLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		for _, p := range g.cfg.Providers {
-			for model := range p.Models {
-				s := g.state(model, p.Name)
-				s.mu.Lock()
-				if s.State != "open" || time.Now().Before(s.Until) || s.ProbeInFlight {
-					s.mu.Unlock()
-					continue
-				}
-				s.State = "half-open"
-				s.ProbeInFlight = true
-				s.mu.Unlock()
-				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.cfg.Routing.TTFT+2)*time.Second)
-				payload, _ := json.Marshal(map[string]any{"model": p.Models[model], "messages": []map[string]string{{"role": "user", "content": "hi"}}, "max_tokens": 5})
-				path := "/v1/chat/completions"
-				if p.Protocol == "anthropic" {
-					path = "/v1/messages"
-				}
-				req := httptest.NewRequest(http.MethodPost, path, nil).WithContext(ctx)
-				req.Header = make(http.Header)
-				res := g.call(ctx, httptest.NewRecorder(), req, p, model, payload, false)
-				g.finish(model, p.Name, res.ok, res.status, res.ttft, res.tps)
-				cancel()
-			}
-		}
+	for now := range ticker.C {
+		g.healthSweep(now)
 	}
 }
 func jsonResponse(w http.ResponseWriter, status int, v any) {

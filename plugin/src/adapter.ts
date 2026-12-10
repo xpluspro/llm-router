@@ -105,16 +105,20 @@ function statusText(status: StatusMap): string {
     const fingerprint = row.fingerprint_status ?? "Unknown";
     const tokenizer = row.tokenizer_delta === undefined ? "" : ` tokenizer=${row.tokenizer_delta}`;
     const divergence = row.js_divergence === undefined ? "" : ` js=${row.js_divergence.toFixed(3)}`;
-    return `${row.model}/${row.channel} ${row.state} ttft=${row.ttft.toFixed(2)}s tps=${row.tps.toFixed(1)} fingerprint=${fingerprint}${tokenizer}${divergence}`;
+    const strategy = row.model_strategy ?? row.strategy;
+    const cost = row.effective_cost_cny === null || row.effective_cost_cny === undefined ? "" : ` price_cny_per_million=${row.effective_cost_cny.toFixed(4)}`;
+    return `${row.model}/${row.channel} ${row.state}${strategy ? ` strategy=${strategy}` : ""}${cost} ttft=${row.ttft.toFixed(2)}s tps=${row.tps.toFixed(1)} fingerprint=${fingerprint}${tokenizer}${divergence}`;
   }).join(" | ");
 }
 
 function highlightForEvent(event: RouterEvent): Highlight | undefined {
+  const strategy = event.strategy ?? event.model_strategy;
+  const cost = event.effective_cost_cny === null || event.effective_cost_cny === undefined ? "" : ` price_cny_per_million=${event.effective_cost_cny.toFixed(4)}`;
   if (event.type === "retry") return { text: `Router: ${event.from ?? "previous"} -> ${event.channel ?? "next"}${event.reason ? ` (${event.reason})` : ""}`, level: "warning" };
-  if (event.type === "route") {
+  if (event.type === "route" || event.type === "update") {
     const fingerprint = event.fingerprint_status ? ` - ${event.fingerprint_status}` : "";
     const timing = event.ttft === undefined && event.tps === undefined ? "" : ` - ${event.ttft?.toFixed(1) ?? "?"}s - ${event.tps?.toFixed(1) ?? "?"}t/s`;
-    return { text: `Router: ${event.channel ?? "provider"}${timing} [ok]${fingerprint}`, level: "info" };
+    return { text: `Router: ${event.channel ?? "provider"}${strategy ? ` strategy=${strategy}` : ""}${cost}${timing} [${event.type === "update" ? "updated" : "ok"}]${fingerprint}`, level: "info" };
   }
   if (event.type === "fingerprint") return { text: `Router: ${event.channel ?? "provider"} - ${event.fingerprint_status ?? event.reason ?? "fingerprint warning"}`, level: "warning" };
   if (event.type === "circuit") return { text: `Router: ${event.channel ?? "provider"} - circuit ${event.reason ?? "changed"}`, level: "warning" };
@@ -247,6 +251,15 @@ async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext,
   while (!controller.signal.aborted) {
     try {
       for await (const event of runtime.client.events(controller.signal)) {
+        if (event.type === "strategy") {
+          if (event.scope === "session" && !eventBelongsToSession(event, sessionId)) continue;
+          if (event.scope === "model" && event.model !== logicalRouterModel(context.model?.id)) continue;
+          if (event.scope !== "global" && event.scope !== "model" && event.scope !== "session") continue;
+          const effective = await runtime.client.statusSummary(controller.signal, logicalRouterModel(context.model?.id), sessionId);
+          runtime.normalStatus = `Router: strategy=${effective.effective_strategy ?? effective.default_strategy ?? "adaptive"}`;
+          context.ui?.setStatus?.(STATUS_KEY, runtime.normalStatus);
+          continue;
+        }
         if (!eventBelongsToSession(event, sessionId)) continue;
         const highlight = highlightForEvent(event);
         if (!highlight) continue;
@@ -290,10 +303,23 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
       context.ui?.notify?.(`Router ${kind} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
   };
+  const mode = async (args: string, context: HostCommandContext) => {
+    if (offline) return notifyOffline(context);
+    const strategy = args.trim().split(/\s+/)[0];
+    const sessionId = sessionIdFromContext(context);
+    if (!strategy || !sessionId) return context.ui?.notify?.("Usage: /router-mode STRATEGY (an active session is required)", "warning");
+    try {
+      await runtime.client.strategy("session", sessionId, strategy);
+      context.ui?.notify?.(`Router session strategy: ${strategy}`, "info");
+    } catch (error) {
+      context.ui?.notify?.(`Router mode failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+    }
+  };
   const router = async (args: string, context: HostCommandContext) => {
     const parts = args.trim().split(/\s+/).filter(Boolean);
     const command = (parts[0] ?? "status").toLowerCase();
     const model = logicalRouterModel(context.model?.id);
+    if (command === "mode") return mode(parts.slice(1).join(" "), context);
     if (command === "status") return status("", context);
     if (!model) return context.ui?.notify?.("Router: no active model", "warning");
     if (command === "pin" || command === "unpin" || command === "ban" || command === "unban" || command === "calibrate" || command === "check") {
@@ -315,6 +341,7 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
 
   host.registerCommand?.("router", { description: "Show or control router status", handler: router });
   host.registerCommand?.("router-status", { description: "Show router status", handler: status });
+  host.registerCommand?.("router-mode", { description: "Set persistent session routing strategy", handler: mode });
   for (const kind of ["pin", "unpin", "disable", "enable", "recover", "probe", "fingerprint", "calibrate"] as const) {
     host.registerCommand?.(`router-${kind}`, { description: `${kind} a router channel`, handler: action(kind) });
   }

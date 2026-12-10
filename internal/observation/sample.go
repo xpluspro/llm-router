@@ -37,6 +37,16 @@ type Sample struct {
 	seenReasoning     float64
 	hasOutputUsage    bool
 	hasReasoningUsage bool
+	billed            struct {
+		input, output, cached, created float64
+		hasInput, hasOutput            bool
+	}
+}
+
+// BilledUsage excludes heuristic output counts and similarly named tool payload fields.
+func (s Sample) BilledUsage() (input, output, cached, created float64, ok bool) {
+	u := s.billed
+	return u.input, u.output, u.cached, u.created, u.hasInput && u.hasOutput
 }
 
 const maxPending = 256 << 10
@@ -116,6 +126,16 @@ func decodeObject(data []byte) JSON {
 }
 
 func (s *Sample) observeJSON(j JSON) {
+	if usage, ok := j["usage"].(map[string]any); ok {
+		s.readBilledUsage(usage)
+	}
+	for _, k := range []string{"message", "response"} {
+		if envelope, ok := j[k].(map[string]any); ok {
+			if usage, ok := envelope["usage"].(map[string]any); ok {
+				s.readBilledUsage(usage)
+			}
+		}
+	}
 	if model := stringValue(j, "model"); model != "" {
 		s.Model = model
 	}
@@ -174,6 +194,34 @@ func (s *Sample) walk(j JSON, inReasoning bool) {
 	}
 	if !s.hasOutputUsage {
 		s.OutputTokens = s.seenOutput
+	}
+}
+
+func (s *Sample) readBilledUsage(u map[string]any) {
+	for k, v := range u {
+		n, ok := number(v)
+		if !ok || n < 0 {
+			continue
+		}
+		switch k {
+		case "input_tokens", "prompt_tokens":
+			s.billed.input = n
+			s.billed.hasInput = true
+		case "output_tokens", "completion_tokens":
+			s.billed.output = n
+			s.billed.hasOutput = true
+		case "cache_read_input_tokens", "cached_tokens", "prompt_cached_tokens":
+			s.billed.cached = n
+		case "cache_creation_input_tokens":
+			s.billed.created = n
+		}
+	}
+	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
+		if d, ok := u[key].(map[string]any); ok {
+			if n, ok := number(d["cached_tokens"]); ok && n >= 0 {
+				s.billed.cached = n
+			}
+		}
 	}
 }
 

@@ -1,0 +1,5 @@
+# Official model prices in USD per million tokens.
+# Provider model_multipliers and output_multipliers live in config.yaml.
+input_weight: 0.75
+output_weight: 0.25
+models: {}

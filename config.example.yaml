@@ -2,6 +2,12 @@ server:
   listen: "127.0.0.1:8080"
   api_key: ""
 routing:
+  default_strategy: adaptive
+  model_strategies: {}
+  price_weight: 0
+  probing:
+    active_health_probe: true
+    active_fingerprint_probe: true
   ttft_timeout_sec: 30
   stream_idle_timeout_sec: 60
   max_retries: 2
@@ -10,12 +16,21 @@ routing:
   circuit_breaker:
     failure_threshold: 2
     base_cooldown_sec: 60
+pricing:
+  base_file: ./pricing.yaml
+  input_weight: 0.75
+  output_weight: 0.25
 providers:
   - name: "cctq"
     protocol: "openai"
     base_url: "https://www.cctq.ai/v1"
     api_key: "${CCTQ_GPT_API_KEY}"
     priority: 10
+    # Set your actual CNY / USD-credit rate before enabling price estimates.
+    # recharge_rate: 1.8
+    # model_multipliers: {gpt-6.2-astra: 1.0}
+    # active_health_probe: false
+    # active_fingerprint_probe: false
     models:
       gpt-6.2-astra: "gpt-6.2-astra"
   - name: "micu"

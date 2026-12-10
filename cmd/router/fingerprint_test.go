@@ -43,7 +43,7 @@ func TestCalibrationPolicyAndSessionPin(t *testing.T) {
 		}
 		return w
 	}
-	candidates := func(session string) []Provider { return g.candidates("m", session, "/v1/chat/completions") }
+	candidates := func(session string) []Provider { return g.candidates("m", session, "/v1/chat/completions", "adaptive") }
 	action("trusted", "calibrate")
 	v := action("fast", "fingerprint")
 	if !strings.Contains(v.Body.String(), `"Degraded"`) {
@@ -60,7 +60,7 @@ func TestCalibrationPolicyAndSessionPin(t *testing.T) {
 		t.Fatal(cs)
 	}
 	action("", "unpin")
-	g.bind("s", "m", "fast")
+	g.bind("s", "m", "fast", "adaptive")
 	g.cfg.Fingerprint.OnDegraded = "demote"
 	if cs := candidates("s"); len(cs) != 2 || cs[1].Name != "fast" {
 		t.Fatal(cs)

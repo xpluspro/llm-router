@@ -1,5 +1,5 @@
 /** Public wire types for the router management API. */
-export type RouterEventType = "circuit" | "retry" | "route" | "fingerprint" | "update";
+export type RouterEventType = "circuit" | "retry" | "route" | "fingerprint" | "update" | "strategy";
 
 export interface StatusRow {
   model: string;
@@ -11,6 +11,11 @@ export interface StatusRow {
   tps: number;
   success: number;
   sticky: number;
+  strategy?: string;
+  model_strategy?: string;
+  effective_cost_cny?: number | null;
+  active_health_probe?: boolean | string;
+  active_fingerprint_probe?: boolean | string;
   fingerprint_status?: string;
   last_fingerprint_at?: string;
   tokenizer_delta?: number;
@@ -22,6 +27,13 @@ export interface StatusRow {
 
 export type StatusMap = Record<string, StatusRow[]>;
 
+export interface StatusSummary {
+  default_strategy?: string;
+  today_cost_cny?: number;
+  model_strategies?: Record<string, string>;
+  effective_strategy?: string;
+}
+
 export interface RouterEvent {
   type: RouterEventType;
   model?: string;
@@ -31,9 +43,15 @@ export interface RouterEvent {
   reason?: string;
   ttft?: number;
   tps?: number;
+  strategy?: string;
+  model_strategy?: string;
+  effective_cost_cny?: number | null;
+  today_cost_cny?: number;
+  scope?: "global" | "model" | "session";
+  target?: string;
   fingerprint_status?: string;
-}
 
+}
 export interface ActionRequest {
   model: string;
   channel?: string;
@@ -142,6 +160,23 @@ export class RouterClient {
 
   status(signal?: AbortSignal): Promise<StatusMap> {
     return this.request<StatusMap>("/api/status", { signal });
+  }
+  statusSummary(signal?: AbortSignal, model?: string, sessionId?: string): Promise<StatusSummary> {
+    const query = new URLSearchParams({ summary: "1" });
+    if (model) query.set("model", model);
+    if (sessionId) query.set("session_id", sessionId);
+    return this.request<StatusSummary>(`/api/status?${query}`, { signal });
+  }
+
+  strategy(scope: "global" | "model" | "session", target: string, strategy: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (!strategy) throw new Error("strategy is required");
+    if (scope !== "global" && !target) throw new Error(`target is required for ${scope}`);
+    return this.request<Record<string, unknown>>("/api/strategy", {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope, target, strategy }),
+    });
   }
 
   action(request: ActionRequest, signal?: AbortSignal): Promise<Record<string, unknown>> {
