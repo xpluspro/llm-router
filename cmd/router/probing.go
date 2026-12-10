@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"net/http/httptest"
 	"time"
 )
 
@@ -23,7 +23,6 @@ func (g *gateway) healthEnabled(p Provider) bool {
 	}
 	return true
 }
-
 
 // healthSweep advances expired circuits to half-open and makes one real,
 // provider-directed recovery attempt for each eligible model. Keeping the
@@ -54,23 +53,39 @@ func (g *gateway) healthSweep(now time.Time) {
 				continue
 			}
 			s.ProbeInFlight = true
+			epoch := s.Epoch
 			s.mu.Unlock()
 
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.cfg.Routing.TTFT+2)*time.Second)
+			ttft, idle := g.timeouts(p, model)
+			ctx, cancel := context.WithTimeout(context.Background(), ttft+idle+2*time.Second)
 			payload, _ := json.Marshal(map[string]any{
 				"model":      p.Models[model],
 				"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 				"max_tokens": 5,
+				"stream":     true,
 			})
 			path := "/v1/chat/completions"
 			if p.Protocol == "anthropic" {
 				path = "/v1/messages"
 			}
-			req := httptest.NewRequest(http.MethodPost, path, nil).WithContext(ctx)
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost"+path, nil)
 			req.Header = make(http.Header)
-			res := g.call(ctx, httptest.NewRecorder(), req, p, model, payload, false)
-			g.finish(model, p.Name, res.ok, res.status, res.ttft, res.tps)
+			res := g.call(ctx, &probeWriter{header: make(http.Header)}, req, p, model, payload, true)
+			res.epoch = epoch
+			if errors.Is(ctx.Err(), context.Canceled) {
+				g.abandon(model, p.Name, epoch)
+			} else {
+				g.finishResult(model, p.Name, res)
+			}
 			cancel()
 		}
 	}
 }
+
+// Recovery probes validate and measure responses without retaining their bodies.
+type probeWriter struct{ header http.Header }
+
+func (w *probeWriter) Header() http.Header          { return w.header }
+func (*probeWriter) WriteHeader(int)                {}
+func (*probeWriter) Write(body []byte) (int, error) { return len(body), nil }
+func (*probeWriter) Flush()                         {}

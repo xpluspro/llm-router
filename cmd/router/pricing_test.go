@@ -148,9 +148,9 @@ func TestPricingUsesImportedCCTQTierCacheRate(t *testing.T) {
 	c := pricing.Normalize(pricing.Config{
 		Models: map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4, CacheRead: .005}},
 		Providers: map[string]pricing.ProviderPricing{"cctq": {
-			RechargeRate: .2,
-			ModelMultipliers: map[string]float64{"m": 160},
-			OutputMultipliers: map[string]float64{"m": 100},
+			RechargeRate:         .2,
+			ModelMultipliers:     map[string]float64{"m": 160},
+			OutputMultipliers:    map[string]float64{"m": 100},
 			CacheReadMultipliers: map[string]float64{"m": 80},
 		}},
 	})
@@ -167,10 +167,10 @@ func TestPricingUsesImportedCCTQTierCacheWriteRate(t *testing.T) {
 	c := pricing.Normalize(pricing.Config{
 		Models: map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4, CacheRead: .005}},
 		Providers: map[string]pricing.ProviderPricing{"cctq": {
-			RechargeRate: .2,
-			ModelMultipliers: map[string]float64{"m": 160},
-			OutputMultipliers: map[string]float64{"m": 100},
-			CacheReadMultipliers: map[string]float64{"m": 80},
+			RechargeRate:          .2,
+			ModelMultipliers:      map[string]float64{"m": 160},
+			OutputMultipliers:     map[string]float64{"m": 100},
+			CacheReadMultipliers:  map[string]float64{"m": 80},
 			CacheWriteMultipliers: map[string]float64{"m": 200},
 		}},
 	})
@@ -186,11 +186,11 @@ func TestPricingUsesImportedCCTQTierCacheWriteRate(t *testing.T) {
 func TestPricingDoesNotGuessTieredAccountRecharge(t *testing.T) {
 	g := &gateway{pricingState: pricingState{pricing: pricing.Normalize(pricing.Config{
 		USDToCNY: 7.2,
-		Models: map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4}},
+		Models:   map[string]pricing.ModelPrice{"m": {Input: .05, Output: .4}},
 		Providers: map[string]pricing.ProviderPricing{"cctq": {
 			RequiresRechargeRate: true,
-			ModelMultipliers: map[string]float64{"m": 160},
-			OutputMultipliers: map[string]float64{"m": 100},
+			ModelMultipliers:     map[string]float64{"m": 160},
+			OutputMultipliers:    map[string]float64{"m": 100},
 		}},
 	})}}
 	var s observation.Sample

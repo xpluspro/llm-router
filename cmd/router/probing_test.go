@@ -51,8 +51,8 @@ func TestHealthSweepMakesOneProviderRecoveryAttempt(t *testing.T) {
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer upstream.Close()
 
@@ -135,7 +135,6 @@ func TestPassiveCooldownUsesOneRealRequestAndRetry(t *testing.T) {
 		t.Fatalf("failed half-open state=%q, want open", state)
 	}
 }
-
 
 func TestPassiveRealSuccessRecoveryBypassesStickyFallback(t *testing.T) {
 	var primary, fallback atomic.Int32

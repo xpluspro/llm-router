@@ -41,7 +41,6 @@ func TestProxyDoesNotForwardClientUserAgentToProvider(t *testing.T) {
 	}
 }
 
-
 func TestStreamingFalse200FailsOverBeforeWritingHeaders(t *testing.T) {
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -226,8 +225,8 @@ func TestResponsesToolEventIsAValidFirstChunk(t *testing.T) {
 func TestTimeoutDefaultsAndModelOverrides(t *testing.T) {
 	cfg := Config{}
 	cfg.defaults()
-	if cfg.Routing.TTFT != 30 || cfg.Routing.StreamIdleTimeout != 60 {
-		t.Fatalf("TTFT=%d idle=%d", cfg.Routing.TTFT, cfg.Routing.StreamIdleTimeout)
+	if cfg.Routing.TTFT != 60 || cfg.Routing.StreamIdleTimeout != 60 || cfg.Routing.MinTPS != 15 {
+		t.Fatalf("TTFT=%d idle=%d min_tps=%g", cfg.Routing.TTFT, cfg.Routing.StreamIdleTimeout, cfg.Routing.MinTPS)
 	}
 	g := testGateway(t)
 	g.cfg.Routing.TTFT = 30

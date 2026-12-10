@@ -17,18 +17,19 @@ type strategyKey struct{}
 type strategyState struct {
 	global           string
 	models, sessions map[string]string
+	probeRequests    map[string]uint64
 }
 type strategySummary struct {
-	Default          string            `json:"default_strategy"`
-	Models           map[string]string `json:"model_strategies"`
-	Today            float64           `json:"today_cost_cny"`
-	HealthProbe      bool              `json:"active_health_probe"`
-	Effective        string            `json:"effective_strategy,omitempty"`
+	Default     string            `json:"default_strategy"`
+	Models      map[string]string `json:"model_strategies"`
+	Today       float64           `json:"today_cost_cny"`
+	HealthProbe bool              `json:"active_health_probe"`
+	Effective   string            `json:"effective_strategy,omitempty"`
 }
 
 func (c Config) validateStrategies() error {
-	if !router.Valid(c.Routing.DefaultStrategy) || c.Routing.PriceWeight < 0 {
-		return fmt.Errorf("invalid routing.default_strategy or routing.price_weight")
+	if !router.Valid(c.Routing.DefaultStrategy) {
+		return fmt.Errorf("invalid routing.default_strategy")
 	}
 	for m, s := range c.Routing.ModelStrategies {
 		if !router.Valid(s) || !c.hasModel(m) {
@@ -120,13 +121,27 @@ func (g *gateway) setStrategy(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, ev)
 }
 
-func (g *gateway) candidates(model, session, path, strategy string) []Provider {
+func (g *gateway) candidates(model, session, path, strategy string, inputTokens ...int) []Provider {
 	key := session + "\x00" + model
+	inputLength := 0
+	if len(inputTokens) > 0 {
+		inputLength = inputTokens[0]
+	}
+	now := time.Now()
 	g.mu.Lock()
 	pin := g.pins[key]
 	binding := g.sticky[key]
+	if session != "" && binding.channel != "" {
+		if now.Before(binding.expires) {
+			binding.expires = now.Add(g.stickyTTL())
+			binding.touched = now
+			g.sticky[key] = binding
+		} else {
+			delete(g.sticky, key)
+			binding = stickyItem{}
+		}
+	}
 	g.mu.Unlock()
-	now := time.Now()
 	sticky := ""
 	pool := make([]router.Candidate, 0, len(g.cfg.Providers))
 	trials := make(map[string]bool)
@@ -135,16 +150,30 @@ func (g *gateway) candidates(model, session, path, strategy string) []Provider {
 	if path == "/v1/messages" {
 		protocol = "anthropic"
 	}
+	var fallback Provider
+	fallbackUntil := time.Time{}
 	for _, p := range g.cfg.Providers {
 		if _, ok := p.Models[model]; !ok || p.Protocol != protocol || pin != "" && pin != p.Name {
 			continue
 		}
 		s := g.state(model, p.Name)
 		s.mu.Lock()
-		if s.State == "open" && !now.Before(s.Until) {
-			s.State = "half-open"
+		if s.Disabled {
+			s.mu.Unlock()
+			continue
 		}
-		if s.Disabled || s.State == "open" || s.State == "half-open" && s.ProbeInFlight {
+		if s.State == "open" {
+			if !now.Before(s.Until) {
+				s.State = "half-open"
+			} else {
+				if !s.ProbeInFlight && (fallbackUntil.IsZero() || s.Until.Before(fallbackUntil)) {
+					fallback, fallbackUntil = p, s.Until
+				}
+				s.mu.Unlock()
+				continue
+			}
+		}
+		if s.State == "half-open" && s.ProbeInFlight {
 			s.mu.Unlock()
 			continue
 		}
@@ -158,21 +187,43 @@ func (g *gateway) candidates(model, session, path, strategy string) []Provider {
 			}
 			success = float64(n) / float64(len(s.Recent))
 		}
-		v := router.Candidate{Name: p.Name, Priority: p.Priority, TTFT: s.TTFT, TPS: s.TPS, Success: success, LowTPS: s.TPS > 0 && s.TPS < g.cfg.Routing.MinTPS}
-		trials[p.Name] = s.State == "half-open" && !g.healthEnabled(p)
-		if binding.channel == p.Name && binding.strategy == strategy && now.Before(binding.expires) && s.State == "closed" {
+		state := s.State
+		s.mu.Unlock()
+		ttft, tps := g.effectiveMetrics(model, p.Name, now)
+		v := router.Candidate{Name: p.Name, Priority: p.Priority, TTFT: ttft, TPS: tps, Success: success}
+		trials[p.Name] = state == "half-open" && !g.healthEnabled(p)
+		if binding.channel == p.Name && now.Before(binding.expires) && state == "closed" {
 			sticky = p.Name
 		}
-		s.mu.Unlock()
-		if strategy == "cost_first" || strategy == "adaptive" && g.cfg.Routing.PriceWeight > 0 {
+		if strategy == "cost_first" || strategy == "adaptive" {
 			v.Price = g.quote(model, p)
 		}
 		pool = append(pool, v)
 		providers[p.Name] = p
 	}
-	ranked := router.Rank(pool, strategy, sticky, g.cfg.Routing.PriceWeight)
-	// A fallback's sticky binding must not starve a passive health recovery trial.
-	if strategy != "strict_priority" {
+	incumbent := ""
+	incumbentKey := protocol + "\x00" + model + "\x00" + strategy
+	if pin == "" {
+		g.mu.Lock()
+		incumbent = g.incumbents[incumbentKey]
+		g.mu.Unlock()
+	}
+	ranked := router.Rank(pool, strategy, sticky, incumbent, g.hysteresisRatio())
+	longSticky := inputLength > g.cacheStickyProtectTokens() && sticky != ""
+	if longSticky {
+		for i, candidate := range ranked {
+			if candidate.Name == sticky {
+				copy(ranked[1:i+1], ranked[:i])
+				ranked[0] = candidate
+				break
+			}
+		}
+	}
+	if len(ranked) == 0 && !fallbackUntil.IsZero() {
+		return []Provider{fallback}
+	}
+	// A passive recovery probe must not be delayed by normal ranking.
+	if !longSticky && strategy != "strict_priority" {
 		for i, v := range ranked {
 			if trials[v.Name] {
 				copy(ranked[1:i+1], ranked[:i])
@@ -181,9 +232,81 @@ func (g *gateway) candidates(model, session, path, strategy string) []Provider {
 			}
 		}
 	}
+	if pin == "" && len(ranked) > 0 && !trials[ranked[0].Name] && !longSticky {
+		g.mu.Lock()
+		if g.incumbents == nil {
+			g.incumbents = make(map[string]string)
+		}
+		if len(g.incumbents) >= 1024 {
+			for key := range g.incumbents {
+				delete(g.incumbents, key)
+				break
+			}
+		}
+		g.incumbents[incumbentKey] = ranked[0].Name
+		g.mu.Unlock()
+	}
+	if !longSticky && (strategy == "adaptive" || strategy == "speed_first") && inputLength < 4000 && len(ranked) > 1 {
+		interval := g.probeIntervalRequests()
+		probeKey := protocol + "\x00" + model + "\x00" + strategy
+		g.mu.Lock()
+		if g.modes.probeRequests == nil {
+			g.modes.probeRequests = make(map[string]uint64)
+		}
+		g.modes.probeRequests[probeKey]++
+		due := g.modes.probeRequests[probeKey]%uint64(interval) == 0
+		g.mu.Unlock()
+		if due {
+			oldest := -1
+			var oldestAt time.Time
+			for i := 1; i < len(ranked); i++ {
+				s := g.state(model, ranked[i].Name)
+				s.mu.Lock()
+				last := s.LastMetricSample
+				healthy := s.State == "closed" && !s.Disabled
+				s.mu.Unlock()
+				if healthy && (last.IsZero() || now.Sub(last) >= 15*time.Minute) && (oldest < 0 || last.Before(oldestAt)) {
+					oldest, oldestAt = i, last
+				}
+			}
+			if oldest > 0 {
+				probe := ranked[oldest]
+				copy(ranked[1:oldest+1], ranked[:oldest])
+				ranked[0] = probe
+			}
+		}
+	}
 	out := make([]Provider, len(ranked))
 	for i, v := range ranked {
 		out[i] = providers[v.Name]
 	}
 	return out
+}
+
+func (g *gateway) stickyTTL() time.Duration {
+	if g.cfg.Routing.StickySessionTTL > 0 {
+		return g.cfg.Routing.StickySessionTTL
+	}
+	return 15 * time.Minute
+}
+
+func (g *gateway) hysteresisRatio() float64 {
+	if g.cfg.Routing.HysteresisRatio > 0 {
+		return g.cfg.Routing.HysteresisRatio
+	}
+	return .10
+}
+
+func (g *gateway) cacheStickyProtectTokens() int {
+	if g.cfg.Routing.CacheStickyProtectTokens > 0 {
+		return g.cfg.Routing.CacheStickyProtectTokens
+	}
+	return 8000
+}
+
+func (g *gateway) probeIntervalRequests() int {
+	if g.cfg.Routing.ProbeIntervalRequests > 0 {
+		return g.cfg.Routing.ProbeIntervalRequests
+	}
+	return 20
 }

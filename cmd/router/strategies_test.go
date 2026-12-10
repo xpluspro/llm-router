@@ -38,9 +38,9 @@ func TestProxyResolvesAllStrategyScopes(t *testing.T) {
 			t.Fatalf("%d %+v", w.Code, last)
 		}
 	}
-	route("s", "", "adaptive", "primary")
+	route("s", "", "adaptive", "fast")
 	route("s", "speed_first", "speed_first", "fast")
-	route("s", "", "adaptive", "primary")
+	route("s", "", "adaptive", "fast")
 	set := func(scope, target, strategy string) {
 		t.Helper()
 		b, _ := json.Marshal(map[string]string{"scope": scope, "target": target, "strategy": strategy})
@@ -53,7 +53,7 @@ func TestProxyResolvesAllStrategyScopes(t *testing.T) {
 	set("session", "s", "speed_first")
 	route("s", "", "speed_first", "fast")
 	route("s", "strict_priority", "strict_priority", "primary")
-	route("other", "", "adaptive", "primary")
+	route("other", "", "adaptive", "fast")
 	set("model", "m", "strict_priority")
 	route("other", "", "strict_priority", "primary")
 	set("global", "", "cost_first")

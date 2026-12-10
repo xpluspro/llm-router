@@ -5,7 +5,7 @@
 <title>LLM Router</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
-<style>.control{background:#18181b;border:1px solid #52525b;border-radius:.25rem;padding:.25rem .5rem} .control:disabled{opacity:.55} dialog::backdrop{background:#000a}</style>
+<style>:root{color-scheme:dark}.control{color:#f4f4f5;background:#18181b;border:1px solid #52525b;border-radius:.25rem;padding:.25rem .5rem} select.control option{color:#f4f4f5;background:#18181b} .control:disabled{opacity:.55} dialog::backdrop{background:#000a}</style>
 </head>
 <body class="bg-zinc-950 text-zinc-100" x-data="dashboard()" x-init="start()">
 <header class="border-b border-zinc-800 px-6 py-4 flex items-center justify-between gap-6 flex-wrap"><div><h1 class="text-lg font-semibold">Personal LLM Router</h1><p class="text-xs text-zinc-400 mt-1">本地上游健康与请求路由</p></div><div class="flex items-center gap-4"><label class="text-xs text-zinc-400 flex items-center gap-2">API key <input type="password" autocomplete="off" x-model="apiKey" @change="saveKey()" class="w-44 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200"></label><label class="text-sm text-zinc-300 flex items-center gap-2"><input type="checkbox" x-model="paused" class="accent-emerald-500">暂停事件</label><span class="text-xs" :class="connected ? 'text-emerald-400' : 'text-amber-400'" x-text="connected ? '已连接' : '重连中'"></span></div></header>

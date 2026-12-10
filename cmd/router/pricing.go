@@ -109,7 +109,6 @@ func mergeProviderPricing(base, override pricing.ProviderPricing) pricing.Provid
 	return merged
 }
 
-
 func effectiveRate(c pricing.Config, model string, p Provider) (pricing.ModelPrice, float64, bool) {
 	r, ok := c.Models[model]
 	if !ok {
@@ -478,8 +477,7 @@ func setYAMLMap(m *yaml.Node, key string, vals map[string]float64) {
 	}
 }
 
-
-	func setProviderCacheMultipliers(doc *yaml.Node, name string, read, write map[string]float64, requiresRate bool) {
+func setProviderCacheMultipliers(doc *yaml.Node, name string, read, write map[string]float64, requiresRate bool) {
 	var section *yaml.Node
 	for i := 0; i+1 < len(doc.Content); i += 2 {
 		if doc.Content[i].Value == "pricing" {

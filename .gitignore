@@ -1,5 +1,6 @@
 /router
 /llm-router
 /*-response.json
-/baselines.yaml
+/config.yaml
+/.env
 /plugin/node_modules/

@@ -6,25 +6,32 @@ import (
 )
 
 func (g *gateway) reserve(model, channel string) bool {
+	ok, _ := g.reserveEpoch(model, channel)
+	return ok
+}
+
+func (g *gateway) reserveEpoch(model, channel string) (bool, uint64) {
 	s := g.state(model, channel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Disabled || s.State == "open" {
-		return false
+		return false, 0
 	}
 	if s.State == "half-open" {
 		if s.ProbeInFlight {
-			return false
+			return false, 0
 		}
 		s.ProbeInFlight = true
 	}
-	return true
+	return true, s.Epoch
 }
 
-func (g *gateway) abandon(model, channel string) {
+func (g *gateway) abandon(model, channel string, epochs ...uint64) {
 	s := g.state(model, channel)
 	s.mu.Lock()
-	s.ProbeInFlight = false
+	if len(epochs) == 0 || s.Epoch == epochs[0] {
+		s.ProbeInFlight = false
+	}
 	s.mu.Unlock()
 }
 
@@ -53,6 +60,14 @@ func (g *gateway) publishRoute(model, channel, session string, out *result) {
 }
 
 func (g *gateway) bind(session, model, channel string, strategy string) {
+	if session == "" || model == "" || channel == "" {
+		return
+	}
+	now := time.Now()
+	ttl := g.cfg.Routing.StickySessionTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	key := session + "\x00" + model
@@ -65,6 +80,5 @@ func (g *gateway) bind(session, model, channel string, strategy string) {
 		}
 		delete(g.sticky, oldest)
 	}
-	now := time.Now()
-	g.sticky[key] = stickyItem{channel: channel, strategy: strategy, expires: now.Add(time.Duration(g.cfg.Routing.StickyTTL) * time.Minute), touched: now}
+	g.sticky[key] = stickyItem{channel: channel, strategy: strategy, expires: now.Add(ttl), touched: now}
 }
