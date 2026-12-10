@@ -25,6 +25,7 @@ providers:
     base_url: "https://www.cctq.ai/v1"
     api_key: "${CCTQ_GPT_API_KEY}"
     priority: 10
+    ttft_timeout_sec: 60
     price_multiplier: 1.0
     models:
       gpt-6.2-astra: "gpt-6.2-astra"
