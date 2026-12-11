@@ -68,6 +68,11 @@ func main() {
 	mux.HandleFunc("POST /api/strategy", g.setStrategy)
 	mux.HandleFunc("POST /api/pricing/import", g.importPricing)
 	mux.HandleFunc("/api/logs", g.getLogs)
+	mux.HandleFunc("GET /api/benchmark", func(w http.ResponseWriter, r *http.Request) {
+		if g.authorized(w, r) {
+			http.ServeFileFS(w, r, routerui.Files, "benchmark.json")
+		}
+	})
 	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
 		if g.authorized(w, r) {
 			g.events.ServeHTTP(w, r)

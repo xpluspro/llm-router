@@ -1,4 +1,10 @@
 # Real-provider routing evidence
+## Latest matched reasoning comparison
+
+The latest comparison is the 2026-12-11 ten-pair run of fixed C (`micu-cheap`) against adaptive A/B/C on `gpt-6.2-astra`. Both completed 10/10 reasoning requests correctly. Both arms selected C for every winning response; adaptive launched two hedges to A that C won. The medians are close and this sample does not establish an adaptive advantage. See the [full method, limitations and matched measurements](reasoning-comparison.md) and the machine-readable [UI benchmark data](../../ui/benchmark.json).
+
+## Previous short-output comparison
+
 
 ![Matched real-provider routing measurements](routing.svg)
 

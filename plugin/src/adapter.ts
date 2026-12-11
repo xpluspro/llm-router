@@ -98,23 +98,33 @@ function parseModelChannel(context: HostContext, args: string): { model?: string
   return { model: logicalRouterModel(parts[0] || context.model?.id), channel: parts[1] };
 }
 
-function statusText(status: StatusMap): string {
-  const rows = Object.values(status).flat();
-  if (!rows.length) return "Router: Offline or no models";
-  return rows.map(row => {
-    const strategy = row.model_strategy ?? row.strategy;
-    const cost = row.effective_cost_cny === null || row.effective_cost_cny === undefined ? "" : ` price_cny_per_million=${row.effective_cost_cny.toFixed(4)}`;
-    return `${row.model}/${row.channel} ${row.state}${strategy ? ` strategy=${strategy}` : ""}${cost} ttft=${row.ttft.toFixed(2)}s tps=${row.tps.toFixed(1)}`;
-  }).join(" | ");
+function statusText(status: StatusMap, model: string | undefined, strategy: string | undefined): string {
+  const models = model && status[model] ? [model] : Object.keys(status);
+  if (!models.length) return "Router · no configured channels";
+  return models.map(name => {
+    const channels = status[name];
+    const table = [["Provider", "State", "TTFT", "tok/s", "Success", "¥/1M"]];
+    for (const c of channels) {
+      const state = c.disabled ? "disabled" : c.state === "closed" ? "healthy" : c.state === "open" ? `open ${c.cooldown}s` : c.state;
+      table.push([c.channel, state, `${c.ttft.toFixed(1)}s`, c.tps.toFixed(1),
+        c.sample_count ? `${Math.round(c.success * 100)}%/${c.sample_count}` : "—",
+        c.effective_cost_cny?.toLocaleString("en-US", {maximumFractionDigits: 3}) ?? "—"]);
+    }
+    const widths = table[0].map((_, i) => Math.max(...table.map(row => row[i].length)));
+    const lines = table.map(row => row.map((cell, i) => i < 2 ? cell.padEnd(widths[i]) : cell.padStart(widths[i])).join("  "));
+    return [`${name} · ${name === model && strategy || channels[0]?.model_strategy || "adaptive"}`, ...lines].join("\n");
+  }).join("\n\n");
 }
 
 function highlightForEvent(event: RouterEvent): Highlight | undefined {
   const strategy = event.strategy ?? event.model_strategy;
-  const cost = event.effective_cost_cny === null || event.effective_cost_cny === undefined ? "" : ` price_cny_per_million=${event.effective_cost_cny.toFixed(4)}`;
-  if (event.type === "retry") return { text: `Router: ${event.from ?? "previous"} -> ${event.channel ?? "next"}${event.reason ? ` (${event.reason})` : ""}`, level: "warning" };
-  if (event.type === "route" || event.type === "update") {
-    const timing = event.ttft === undefined && event.tps === undefined ? "" : ` - ${event.ttft?.toFixed(1) ?? "?"}s - ${event.tps?.toFixed(1) ?? "?"}t/s`;
-    return { text: `Router: ${event.channel ?? "provider"}${strategy ? ` strategy=${strategy}` : ""}${cost}${timing} [${event.type === "update" ? "updated" : "ok"}]`, level: "info" };
+  if (event.type === "retry") return { text: `Router · ${event.from ?? "?"} → ${event.channel ?? "?"}`, level: "warning" };
+  if ((event.type === "route" || event.type === "update") && event.channel) {
+    const parts = ["Router", event.channel, strategy];
+    if (event.ttft != null) parts.push(`${event.ttft.toFixed(1)}s`);
+    if (event.tps != null) parts.push(`${event.tps.toFixed(0)} tok/s`);
+    if (event.effective_cost_cny != null) parts.push(`¥${event.effective_cost_cny.toLocaleString("en-US", {maximumFractionDigits: 3})}/M`);
+    return {text: parts.filter(Boolean).join(" · "), level: "info"};
   }
   if (event.type === "circuit") return { text: `Router: ${event.channel ?? "provider"} - circuit ${event.reason ?? "changed"}`, level: "warning" };
   return undefined;
@@ -211,7 +221,7 @@ export function registerRouterExtension(host: HostApi, options: RouterPluginOpti
     if (options.autostart ?? env("LLM_ROUTER_AUTOSTART") === "1") void runtime.ensureStarted(context, options);
   });
   host.on("session_shutdown", () => runtime.stopEvents());
-  host.on("session_switch", (_event, context) => runtime.startEvents(context, highlightMs));
+  host.on("session_switch", (_event, context) => { if (!offline) runtime.startEvents(context, highlightMs); });
 
   registerCommands(host, runtime, offline);
   return runtime;
@@ -246,13 +256,19 @@ function providerSignal(input: unknown): AbortSignal | undefined {
 async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext, sessionId: string, duration: number, controller: AbortController): Promise<void> {
   while (!controller.signal.aborted) {
     try {
+      const model = logicalRouterModel(context.model?.id);
+      const summary = await runtime.client.statusSummary(controller.signal, model, sessionId);
+      if (controller.signal.aborted) return;
+      runtime.normalStatus = `Router · ${summary.effective_strategy ?? summary.default_strategy ?? "adaptive"}`;
+      context.ui?.setStatus?.(STATUS_KEY, runtime.normalStatus);
       for await (const event of runtime.client.events(controller.signal)) {
         if (event.type === "strategy") {
           if (event.scope === "session" && !eventBelongsToSession(event, sessionId)) continue;
           if (event.scope === "model" && event.model !== logicalRouterModel(context.model?.id)) continue;
           if (event.scope !== "global" && event.scope !== "model" && event.scope !== "session") continue;
           const effective = await runtime.client.statusSummary(controller.signal, logicalRouterModel(context.model?.id), sessionId);
-          runtime.normalStatus = `Router: strategy=${effective.effective_strategy ?? effective.default_strategy ?? "adaptive"}`;
+          if (controller.signal.aborted) return;
+          runtime.normalStatus = `Router · ${effective.effective_strategy ?? effective.default_strategy ?? "adaptive"}`;
           context.ui?.setStatus?.(STATUS_KEY, runtime.normalStatus);
           continue;
         }
@@ -261,7 +277,7 @@ async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext,
         if (!highlight) continue;
         context.ui?.setStatus?.(STATUS_KEY, highlight.text);
         if (event.type === "retry") {
-          const clear = () => context.ui?.setStatus?.(STATUS_KEY, runtime.normalStatus);
+          const clear = () => { if (!controller.signal.aborted) context.ui?.setStatus?.(STATUS_KEY, runtime.normalStatus); };
           if (context.setTimeout) context.setTimeout(clear, duration);
           else setTimeout(clear, duration);
         } else {
@@ -270,6 +286,7 @@ async function consumeEvents(runtime: RouterPluginRuntime, context: HostContext,
       }
     } catch (error) {
       if (controller.signal.aborted) return;
+      context.ui?.setStatus?.(STATUS_KEY, "Router · offline");
       if (!(error instanceof RouterOfflineError)) context.ui?.notify?.(`LLM router events stopped: ${error instanceof Error ? error.message : String(error)}`, "warning");
     }
     if (!controller.signal.aborted) await delay(1000);
@@ -281,8 +298,10 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
   const notifyOffline = (context: HostCommandContext) => context.ui?.notify?.("Router: Offline", "warning");
   const status = async (_args: string, context: HostCommandContext) => {
     try {
-      const current = await runtime.client.status();
-      context.ui?.notify?.(statusText(current), "info");
+      if (offline) return notifyOffline(context);
+      const model = logicalRouterModel(context.model?.id);
+      const [current, summary] = await Promise.all([runtime.client.status(), runtime.client.statusSummary(undefined, model, sessionIdFromContext(context))]);
+      context.ui?.notify?.(statusText(current, model, summary.effective_strategy), "info");
     } catch {
       notifyOffline(context);
     }
@@ -292,6 +311,8 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
     const parsed = parseModelChannel(context, args);
     if (!parsed.model) return context.ui?.notify?.("Usage: /router action MODEL [CHANNEL]", "warning");
     try {
+      const response = await runtime.client.action({action: kind, model: parsed.model, channel: parsed.channel, session_id: sessionIdFromContext(context)});
+      if (response.ok !== true) throw new Error(String(response.error ?? "action failed"));
       context.ui?.notify?.(`Router ${kind}: ${parsed.model}${parsed.channel ? `/${parsed.channel}` : ""}`, "info");
     } catch (error) {
       context.ui?.notify?.(`Router ${kind} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -321,7 +342,7 @@ function registerCommands(host: HostApi, runtime: RouterPluginRuntime, offline: 
       const kind: Action = command === "ban" ? "disable" : command === "unban" ? "enable" : command;
       return action(kind)(`${model}${channel ? ` ${channel}` : ""}`, context);
     }
-    return context.ui?.notify?.("Usage: /router [status|pin CHANNEL|unpin|ban CHANNEL|unban CHANNEL]", "warning");
+    return context.ui?.notify?.("Usage: /router [status | mode STRATEGY | pin CHANNEL | unpin | ban CHANNEL | unban CHANNEL]", "warning");
   };
 
   host.registerCommand?.("router", { description: "Show or control router status", handler: router });

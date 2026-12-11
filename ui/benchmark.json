@@ -1,0 +1,44 @@
+{
+  "model": "gpt-6.2-astra",
+  "date": "2026-12-11",
+  "baseline": "Fixed C (micu-cheap)",
+  "selection": "C 在两轮历史任务中完成 1/2，A、B 各完成 2/2，因此预选 C 为固定对照。",
+  "arms": [
+    {
+      "label": "Fixed C (micu-cheap)",
+      "completed": 10,
+      "total": 10,
+      "median_ttft_s": 4.733527,
+      "median_duration_s": 4.9085035
+    },
+    {
+      "label": "Adaptive A/B/C",
+      "completed": 10,
+      "total": 10,
+      "median_ttft_s": 4.4845415,
+      "median_duration_s": 4.669169
+    }
+  ],
+  "samples": [
+    { "pair": 1, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 4.567841, "duration_s": 4.742224 },
+    { "pair": 1, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 4.875095, "duration_s": 5.070125 },
+    { "pair": 2, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 3.625978, "duration_s": 3.801903 },
+    { "pair": 2, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 5.581369, "duration_s": 5.756240 },
+    { "pair": 3, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 6.150988, "duration_s": 6.420833 },
+    { "pair": 3, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 4.093988, "duration_s": 4.268213 },
+    { "pair": 4, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 6.169330, "duration_s": 6.350327 },
+    { "pair": 4, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 4.115211, "duration_s": 4.289481 },
+    { "pair": 5, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 3.811402, "duration_s": 3.990219 },
+    { "pair": 5, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 5.545525, "duration_s": 5.723271 },
+    { "pair": 6, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 3.548877, "duration_s": 3.609023 },
+    { "pair": 6, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 5.259263, "duration_s": 5.436334 },
+    { "pair": 7, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 3.563333, "duration_s": 3.739706 },
+    { "pair": 7, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 4.059855, "duration_s": 4.118970 },
+    { "pair": 8, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 6.323169, "duration_s": 6.506408 },
+    { "pair": 8, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 4.899213, "duration_s": 5.074783 },
+    { "pair": 9, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 3.588145, "duration_s": 3.762929 },
+    { "pair": 9, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 5.084966, "duration_s": 5.159002 },
+    { "pair": 10, "arm": "Adaptive A/B/C", "completed": true, "ttft_s": 3.276628, "duration_s": 3.453251 },
+    { "pair": 10, "arm": "Fixed C (micu-cheap)", "completed": true, "ttft_s": 5.746880, "duration_s": 5.791040 }
+  ]
+}

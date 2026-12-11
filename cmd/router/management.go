@@ -71,11 +71,12 @@ func (g *gateway) status(w http.ResponseWriter, r *http.Request) {
 			if remain < 0 {
 				remain = 0
 			}
-			successRate := float64(success) / float64(max(1, len(s.Recent)))
+			sampleCount := len(s.Recent)
+			successRate := float64(success) / float64(max(1, sampleCount))
 			stickyCount, disabled := s.Sticky, s.Disabled
 			s.mu.Unlock()
 			ttft, tps := g.effectiveMetrics(model, p.Name, time.Now())
-			e := entry{Model: model, Channel: p.Name, State: state, Disabled: disabled, Cooldown: remain, TTFT: ttft, TPS: tps, Success: successRate, Sticky: stickyCount}
+			e := entry{Model: model, Channel: p.Name, State: state, Disabled: disabled, Cooldown: remain, TTFT: ttft, TPS: tps, Success: successRate, SampleCount: sampleCount, Sticky: stickyCount}
 			e.DefaultStrategy = summary.Default
 			e.ModelStrategy = summary.Models[model]
 			if e.ModelStrategy == "" {

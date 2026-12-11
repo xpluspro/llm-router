@@ -10,6 +10,7 @@ export interface StatusRow {
   ttft: number;
   tps: number;
   success: number;
+  sample_count?: number;
   sticky: number;
   strategy?: string;
   model_strategy?: string;

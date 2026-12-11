@@ -24,6 +24,7 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		reasoningOptions
 		Model    string `json:"model"`
 		Stream   bool   `json:"stream"`
 		Messages []struct {
@@ -169,7 +170,7 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() == context.Canceled {
 			status, msg = 499, "client cancelled before first content"
 		}
-		g.addLog(record{Strategy: strategy, Time: time.Now(), Model: req.Model, Retries: retried, Trace: trace, Duration: time.Since(start).Seconds(), Status: status, Error: msg})
+		g.addLog(record{Reasoning: g.cfg.reasoningRequest(req.Model, req.reasoningOptions), Strategy: strategy, Time: time.Now(), Model: req.Model, Retries: retried, Trace: trace, Duration: time.Since(start).Seconds(), Status: status, Error: msg})
 		if r.Context().Err() == nil {
 			http.Error(w, msg, status)
 		}
@@ -181,5 +182,5 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 	} else if final.committed && !final.ok {
 		logStatus = 598
 	}
-	g.addLog(record{Strategy: strategy, Cost: g.estimate(req.Model, g.provider(final.channel), final.sample), Time: time.Now(), Model: req.Model, Channel: final.channel, Retries: retried, Trace: trace, TTFT: final.ttft, TPS: final.tps, Duration: time.Since(start).Seconds(), Status: logStatus, Error: final.reason})
+	g.addLog(record{Reasoning: g.cfg.reasoningRequest(req.Model, req.reasoningOptions), Completed: final.ok && final.completed && !final.neutral, Strategy: strategy, Cost: g.estimate(req.Model, g.provider(final.channel), final.sample), Time: time.Now(), Model: req.Model, Channel: final.channel, Retries: retried, Trace: trace, TTFT: final.ttft, TPS: final.tps, Duration: time.Since(start).Seconds(), Status: logStatus, Error: final.reason})
 }

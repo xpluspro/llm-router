@@ -68,19 +68,22 @@ func (c Config) validatePolicy() error {
 	return nil
 }
 
+type reasoningOptions struct {
+	Effort    json.RawMessage `json:"reasoning_effort"`
+	Thinking  json.RawMessage `json:"thinking"`
+	Reasoning struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+}
+
+func (c *Config) reasoningRequest(model string, fields reasoningOptions) bool {
+	return slices.Contains(c.Routing.ReasoningModels, model) || len(fields.Effort) > 0 || len(fields.Thinking) > 0 || fields.Reasoning.Effort != ""
+}
+
 func (c *Config) firstTokenTimeout(model string, body []byte) time.Duration {
-	if slices.Contains(c.Routing.ReasoningModels, model) {
-		return c.Routing.FirstTokenTimeoutReasoning
-	}
-	var fields struct {
-		Effort    json.RawMessage `json:"reasoning_effort"`
-		Thinking  json.RawMessage `json:"thinking"`
-		Reasoning struct {
-			Effort string `json:"effort"`
-		} `json:"reasoning"`
-	}
+	var fields reasoningOptions
 	_ = json.Unmarshal(body, &fields)
-	if len(fields.Effort) > 0 || len(fields.Thinking) > 0 || fields.Reasoning.Effort != "" {
+	if c.reasoningRequest(model, fields) {
 		return c.Routing.FirstTokenTimeoutReasoning
 	}
 	return c.Routing.FirstTokenTimeoutStandard

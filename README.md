@@ -45,12 +45,19 @@ After output starts, the client keeps that stream. A slow completed stream enter
 
 Resolve strategy in this order: `X-Router-Strategy`, session override, `routing.model_strategies`, `routing.default_strategy`. Each model, protocol and strategy has a preferred channel shared across sessions. A long prompt with an existing healthy binding stays on that channel to preserve the upstream cache. Set `X-Session-Id` or supply `prompt_cache_key` to identify a conversation. Under `adaptive` and `speed_first`, short requests occasionally sample a healthy alternative with stale measurements.
 
-## Live measurements
+## Live reasoning comparison
 
-![Paired real-provider routing measurements](docs/benchmark/routing.svg)
+Ten interleaved matched requests to `gpt-6.2-astra` compared fixed C (`micu-cheap`) with adaptive A/B/C. Both arms returned the expected reasoning answer and terminal `[DONE]` on all 10 requests.
 
-In the measured sample, adaptive routing had lower **estimated** spend but slower median latency than the fixed primary. One delayed request completed through a second channel after the six-second hedge delay. This demonstrates a price/latency trade-off and live failover, not universal superiority over a single provider. Estimates are not invoices; provider-reported usage differed between channels. [Measurements, raw records, reproduction instructions and unverified fault paths](docs/benchmark/README.md)
+| Measure | Fixed C (micu-cheap) | Adaptive A/B/C |
+| --- | ---: | ---: |
+| Correct completions | 10/10 | 10/10 |
+| Median client-observed TTFT | 4.734 s | 4.485 s |
+| Median terminal `[DONE]` duration | 4.909 s | 4.669 s |
+| Winning channel | C: 10 | C: 10 |
+| Requests with hedge attempt | 0 | 2 |
 
+Adaptive selected the same winning provider as fixed C for all requests. These medians describe one short sample and do not demonstrate a general routing advantage. [Method, limits and matched per-pair data](docs/benchmark/reasoning-comparison.md) · [Machine-readable UI data](ui/benchmark.json) · [Earlier real-provider evidence](docs/benchmark/README.md)
 ## Configuration and operation
 
 The configuration example lists timeout, sampling, cache protection and exploration controls. Duration values accept units such as `10s`, `500ms` and `15m`. A standard request has a 20-second first-token budget. Listed reasoning models and requests that explicitly enable thinking or reasoning effort have a 60-second budget. Both use a separate 10-second header deadline. Configure any front proxy for streaming, disable response buffering and set its upstream read timeout to at least 120 seconds (`proxy_read_timeout 120s` in Nginx).

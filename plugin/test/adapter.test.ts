@@ -75,10 +75,10 @@ test("shows immediate SSE strategy and route cost updates", async () => {
       return new Response(JSON.stringify({ effective_strategy: "strict_priority" }), { status: 200, headers: { "content-type": "application/json" } });
     },
   });
-  const context = { sessionId: "s1", model: { id: "m" }, ui: { setStatus: (_key: string, value: string | undefined) => { if (value) statuses.push(value); if (statuses.length >= 2) resolve(); } } };
+  const context = { sessionId: "s1", model: { id: "m" }, ui: { setStatus: (_key: string, value: string | undefined) => { if (value) statuses.push(value); if (value?.includes("¥")) resolve(); } } };
   runtime.startEvents(context, 5000);
   await promise;
   runtime.stop();
-  assert.equal(statuses.some(value => value.includes("strategy=strict_priority")), true);
-  assert.equal(statuses.some(value => value.includes("price_cny_per_million=0.1250")), true);
+  assert.equal(statuses.includes("Router · strict_priority"), true);
+  assert.equal(statuses.includes("Router · p · speed_first · ¥0.125/M"), true);
 });

@@ -5,15 +5,54 @@
 <title>LLM Router</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
-<style>:root{color-scheme:dark}.control{color:#f4f4f5;background:#18181b;border:1px solid #52525b;border-radius:.25rem;padding:.25rem .5rem} select.control option{color:#f4f4f5;background:#18181b} .control:disabled{opacity:.55} dialog::backdrop{background:#000a}</style>
+<style>
+:root{color-scheme:dark;--surface:#121820;--line:#29323c;--muted:#9aa5b1}
+body{background:#0d1117;color:#e5e7eb}
+.control{color:#e5e7eb;background:#121820;border:1px solid #35404b;border-radius:.55rem;padding:.45rem .65rem}
+select.control option{color:#e5e7eb;background:#121820}
+.control:disabled{opacity:.55}
+dialog{border:1px solid #35404b;box-shadow:0 24px 80px #0009}
+dialog::backdrop{background:#020617c9}
+.panel{background:#121820;border:1px solid var(--line);border-radius:.8rem}
+.eyebrow{font-size:.68rem;text-transform:uppercase;letter-spacing:.12em;color:#9aa5b1}
+.metric-track{height:.55rem;background:#29323c;border-radius:999px;overflow:hidden}
+.metric-fill{height:100%;border-radius:inherit;background:#6b9bd2}
+.axis{display:flex;justify-content:space-between;color:#9aa5b1;font-size:.7rem}
+.focus-ring:focus-visible{outline:2px solid #8fb4df;outline-offset:3px}
+.tab-link{border-bottom:2px solid transparent;color:#aab4c0;padding:.75rem .15rem;font-size:.875rem}
+.tab-link:hover,.tab-link:focus-visible{color:#f3f4f6}
+@media(max-width:640px){.page-pad{padding-left:1rem;padding-right:1rem}}
+</style>
 </head>
 <body class="bg-zinc-950 text-zinc-100" x-data="dashboard()" x-init="start()">
-<header class="border-b border-zinc-800 px-6 py-4 flex items-center justify-between gap-6 flex-wrap"><div><h1 class="text-lg font-semibold">Personal LLM Router</h1><p class="text-xs text-zinc-400 mt-1">本地上游健康与请求路由</p></div><div class="flex items-center gap-4"><label class="text-xs text-zinc-400 flex items-center gap-2">API key <input type="password" autocomplete="off" x-model="apiKey" @change="saveKey()" class="w-44 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200"></label><label class="text-sm text-zinc-300 flex items-center gap-2"><input type="checkbox" x-model="paused" class="accent-emerald-500">暂停事件</label><span class="text-xs" :class="connected ? 'text-emerald-400' : 'text-amber-400'" x-text="connected ? '已连接' : '重连中'"></span></div></header>
-<div class="flex items-center gap-4 flex-wrap border-b border-zinc-800 px-6 py-3 text-sm">
-  <label>全局策略 <select class="control" @change="setStrategy('global','',$event.target.value)"><template x-for="s in strategies" :key="s"><option :value="s" :selected="s === summary.default_strategy" x-text="s"></option></template></select></label>
-  <span>今日估算花费 <strong x-text="money(summary.today_cost_cny)"></strong></span>
-  <span class="text-zinc-400">默认探针 · 健康 <span x-text="probeLabel(summary.active_health_probe)"></span></span>
-  <button class="control" @click="openImport()">导入倍率</button>
+<header class="border-b border-slate-800/80 bg-[#0d1117] px-4 sm:px-6">
+  <div class="mx-auto flex max-w-7xl items-center justify-between gap-4 py-3">
+    <div class="flex items-center gap-3">
+      <span class="grid h-8 w-8 place-items-center rounded-lg bg-slate-800 text-sm font-semibold text-slate-200">R</span>
+      <div><h1 class="text-sm font-semibold">LLM Router</h1><p class="text-[11px] text-slate-500">本地上游健康与请求路由</p></div>
+    </div>
+    <div class="flex items-center gap-3 sm:gap-5">
+      <label class="flex items-center gap-1.5 text-[11px] text-slate-400 sm:gap-2 sm:text-xs">API key <input type="password" autocomplete="off" x-model="apiKey" @change="saveKey()" class="w-24 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 sm:w-36"></label>
+      <label class="flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" x-model="paused" @change="togglePause()" class="accent-slate-300">暂停事件</label>
+      <span class="whitespace-nowrap text-xs" :class="connected?'text-slate-300':'text-amber-300'" x-text="connected?'已连接':'重连中'"></span>
+    </div>
+  </div>
+</header>
+<div class="border-b border-slate-800/80 bg-[#10151c] px-4 sm:px-6">
+  <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 py-2.5">
+    <div class="text-xs text-slate-500"><span>Router</span><span class="px-2">/</span><span class="text-slate-300" x-text="selectedModel||'Models'"></span></div>
+    <div class="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+      <label>全局策略 <select class="control ml-1 py-1" @change="setStrategy('global','',$event.target.value)"><template x-for="s in strategies" :key="s"><option :value="s" :selected="s===summary.default_strategy" x-text="s"></option></template></select></label>
+      <span>今日估算 <strong class="text-slate-200" x-text="money(summary.today_cost_cny)"></strong></span>
+      <span class="hidden md:inline">默认探针 <strong class="text-slate-200" x-text="probeLabel(summary.active_health_probe)"></strong></span>
+      <button class="control py-1 text-xs" @click="openImport()">导入倍率</button>
+    </div>
+  </div>
+  <nav aria-label="Model sections" class="mx-auto flex max-w-7xl gap-6 overflow-x-auto">
+    <a class="tab-link whitespace-nowrap" href="#providers">Providers</a>
+    <a class="tab-link whitespace-nowrap" href="#performance">Performance</a>
+    <a class="tab-link whitespace-nowrap" href="#activity">Activity</a>
+  </nav>
 </div>
 <dialog x-ref="importDialog" class="w-full max-w-xl bg-zinc-900 text-zinc-100 rounded p-5" @cancel="if(importBusy) $event.preventDefault()">
   <h2 class="text-lg mb-3">导入价格倍率</h2>
@@ -26,158 +65,117 @@
   <template x-if="preview"><section><h3>预览变更</h3><pre class="overflow-auto max-h-48 text-xs" x-text="JSON.stringify(preview.changes,null,2)"></pre></section></template>
   <div class="mt-4 flex justify-end gap-2"><button class="control" :disabled="importBusy" @click="$refs.importDialog.close()">取消</button><button class="control" :disabled="importBusy" x-show="preview" @click="preview=null; importError=''">修改</button><button class="control" :disabled="importBusy" @click="importPrices()" x-text="preview ? '确认导入' : '预览'"></button></div>
 </dialog>
-<main class="max-w-7xl mx-auto px-6 py-6 space-y-8">
-<section>
-<div class="flex items-center justify-between mb-3">
-<h2 class="text-sm uppercase tracking-wide text-zinc-400">模型渠道状态</h2>
-<div class="flex items-center gap-3">
-<span class="text-xs text-zinc-500" x-text="updated ? '更新于 ' + updated : ''">
-</span>
-<span class="text-xs text-red-400" x-show="error" x-text="error">
-</span>
-</div>
-</div>
-<template x-for="(channels, model) in status" :key="model">
-<div class="mb-6">
-<div class="flex items-center justify-between mb-2">
-<h3 class="text-base font-medium" x-text="model">
-</h3>
-<label>模型策略 <select class="control" @change="setStrategy('model',model,$event.target.value)">
-<template x-for="s in strategies" :key="s">
-<option :value="s" :selected="s === modelStrategy(model)" x-text="s">
-</option>
-</template>
-</select>
-</label>
-</div>
-<div class="overflow-x-auto border border-zinc-800 rounded">
-<table class="w-full text-sm min-w-[1000px]">
-<thead class="bg-zinc-900 text-zinc-400">
-<tr>
-<th class="text-left px-3 py-2">渠道</th>
-<th class="text-left px-3 py-2">状态</th>
-<th>折算单价 (CNY / 1M)</th>
-<th>健康探针</th>
-<th class="text-right px-3 py-2">TTFT</th>
-<th class="text-right px-3 py-2">TPS</th>
-<th class="text-right px-3 py-2">成功率</th>
-<th class="text-right px-3 py-2">粘性会话</th>
-<th class="text-left px-3 py-2">失败原因</th>
-<th class="text-left px-3 py-2">操作</th>
-</tr>
-</thead>
-<template x-for="c in channels" :key="c.channel">
-<tbody>
-<tr class="border-t border-zinc-800">
-<td class="px-3 py-2 font-medium" x-text="c.channel">
-</td>
-<td class="px-3 py-2">
-<span class="inline-flex rounded px-2 py-1 text-xs" :class="badge(c.state)" x-text="label(c)">
-</span>
-</td>
-<td class="text-right" x-text="money(c.effective_cost_cny)">
-</td>
-<td class="whitespace-nowrap text-xs"><span :class="probeClass(c.active_health_probe)" x-text="probeLabel(c.active_health_probe)"></span></td>
-<td class="px-3 py-2 text-right tabular-nums" x-text="number(c.ttft, 2, 's')">
-</td>
-<td class="px-3 py-2 text-right tabular-nums" x-text="number(c.tps, 1)">
-</td>
-<td class="px-3 py-2 text-right tabular-nums" x-text="(c.success * 100).toFixed(0) + '%' ">
-</td>
-<td class="px-3 py-2 text-right tabular-nums" x-text="c.sticky || 0">
-</td>
-<td class="px-3 py-2 max-w-[240px] truncate text-red-300" :title="c.fail_reason || ''" x-text="c.fail_reason || '—'">
-</td>
-<td class="px-3 py-2 whitespace-nowrap">
-<button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'probe')">探测</button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,c.disabled?'enable':'disable')" x-text="c.disabled?'启用':'禁用'"></button> <button class="border border-zinc-700 rounded px-2 py-1 hover:bg-zinc-800" @click="action(model,c,'recover')">恢复</button>
-</td>
-</tr>
-</tbody>
-</template>
-</table>
-</div>
-</div>
-</template>
-<div x-show="Object.keys(status).length === 0" class="border border-zinc-800 rounded px-4 py-8 text-center text-sm text-zinc-500">暂无渠道状态</div>
-</section>
-<section>
-<div class="flex flex-wrap items-center gap-2 mb-3">
-<h2 class="text-sm uppercase tracking-wide text-zinc-400">最近请求</h2>
-<div class="flex items-center gap-3 flex-wrap">
-<label class="text-xs text-zinc-400">模型 <select x-model="sessionModel" class="w-40 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200">
-<option value="">选择模型</option>
-<template x-for="model in Object.keys(status)" :key="model">
-<option :value="model" x-text="model">
-</option>
-</template>
-</select>
-</label>
-<label class="text-xs text-zinc-400">会话 <input x-model="sessionId" class="w-40 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200">
-</label>
-<button x-show="sessionId && sessionModel" @click="action(sessionModel,{},'unpin')" class="border border-zinc-700 rounded px-2 py-1 text-xs hover:bg-zinc-800">取消粘性</button>
-<span class="text-xs text-zinc-500" x-text="logs.length + ' 条'">
-</span>
-</div>
-</div>
-<div class="overflow-auto border border-zinc-800 rounded">
-<table class="w-full text-sm min-w-[1000px]">
-<thead class="bg-zinc-900 text-zinc-400">
-<tr>
-<th class="text-left px-3 py-2">时间</th>
-<th class="text-left px-3 py-2">模型</th>
-<th class="text-left px-3 py-2">命中渠道 / 重试轨迹</th>
-<th class="text-right px-3 py-2">重试</th>
-<th class="text-right px-3 py-2">TTFT</th>
-<th class="text-right px-3 py-2">TPS</th>
-<th class="text-right px-3 py-2">耗时</th>
-<th class="text-right px-3 py-2">请求成本 CNY</th>
-<th class="text-left px-3 py-2">策略</th>
-<th class="text-right px-3 py-2">结果</th>
-</tr>
-</thead>
-<tbody>
-<template x-for="(l,i) in logs.slice().reverse()" :key="l.time+'-'+i">
-<tr class="border-t border-zinc-800" :class="l.retries ? 'bg-amber-950/30' : ''">
-<td class="px-3 py-2 text-zinc-400" x-text="time(l.time)">
-</td>
-<td class="px-3 py-2" x-text="l.model">
-</td>
-<td class="px-3 py-2" x-text="(l.trace || []).join(' → ') || l.channel">
-</td>
-<td class="px-3 py-2 text-right" x-text="l.retries || 0">
-</td>
-<td class="px-3 py-2 text-right" x-text="number(l.ttft, 2, 's')">
-</td>
-<td class="px-3 py-2 text-right" x-text="number(l.tps, 1)">
-</td>
-<td class="px-3 py-2 text-right" x-text="number(l.duration, 2, 's')">
-</td>
-<td class="px-3 py-2 text-right" x-text="money(l.estimated_cost_cny)">
-</td>
-<td class="px-3 py-2" x-text="l.strategy || '—'">
-</td>
-<td class="px-3 py-2 text-right" :class="l.status<400?'text-emerald-400':'text-red-400'" x-text="l.status + (l.error ? ': '+l.error : '')">
-</td>
-</tr>
-</template>
-</tbody>
-</table>
-</div>
-</section>
+<main class="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+  <section class="panel p-5 sm:p-7" aria-labelledby="model-title">
+    <div class="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
+      <div><p class="eyebrow">Model overview</p><h2 id="model-title" class="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl" x-text="selectedModel || '选择模型'"></h2><p class="mt-2 text-sm text-slate-400">实时渠道健康、路由表现与推理完成率</p></div>
+      <div class="grid gap-3 sm:min-w-64">
+        <label class="text-sm text-slate-300">模型<select x-model="selectedModel" class="control focus-ring mt-1 block w-full" aria-label="选择模型"><option value="">选择模型</option><template x-for="model in modelNames()" :key="model"><option :value="model" x-text="model"></option></template></select></label>
+        <label class="text-sm text-slate-300">模型策略<select class="control mt-1 block w-full" @change="setStrategy('model',selectedModel,$event.target.value)"><template x-for="s in strategies" :key="s"><option :value="s" :selected="s===modelStrategy(selectedModel)" x-text="s"></option></template></select></label>
+      </div>
+    </div>
+    <template x-if="selectedModel && selectedChannels().length"><div class="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-3">
+      <div class="rounded-lg border border-slate-800 bg-slate-950/40 p-4"><p class="eyebrow">Providers</p><p class="mt-2 text-2xl font-semibold" x-text="selectedChannels().length"></p><p class="text-xs text-slate-400">已配置渠道</p></div>
+      <div class="rounded-lg border border-slate-800 bg-slate-950/40 p-4"><p class="eyebrow">Healthy</p><p class="mt-2 text-2xl font-semibold" x-text="healthyCount()+' / '+selectedChannels().length"></p><p class="text-xs text-slate-400">当前可用渠道</p></div>
+      <div class="rounded-lg border border-slate-800 bg-slate-950/40 p-4"><p class="eyebrow">Requests logged</p><p class="mt-2 text-2xl font-semibold" x-text="selectedLogs().length"></p><p class="text-xs text-slate-400">当前日志窗口</p></div>
+    </div></template>
+    <div x-show="selectedModel && !selectedChannels().length" class="mt-6 rounded-lg border border-dashed border-slate-700 p-5 text-sm text-slate-400">此模型暂无渠道状态。</div>
+    <div x-show="!modelNames().length" class="mt-6 rounded-lg border border-dashed border-slate-700 p-5 text-sm text-slate-400">等待模型状态数据…</div>
+  </section>
+  <section id="providers" class="panel scroll-mt-6 p-5 sm:p-6" aria-labelledby="providers-title">
+    <div class="mb-4 flex flex-wrap items-end justify-between gap-3"><div><p class="eyebrow">Live routing</p><h2 id="providers-title" class="mt-1 text-lg font-semibold">Providers</h2></div><p class="text-xs text-slate-400" x-text="updated?'更新于 '+updated:'等待数据'"></p></div>
+    <div x-show="error" role="alert" class="mb-4 rounded-lg border border-red-900 bg-red-950/30 p-3 text-sm text-red-200" x-text="error"></div>
+    <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3" x-show="selectedChannels().length"><template x-for="c in selectedChannels()" :key="c.channel"><article class="rounded-lg border border-slate-800 bg-slate-950/30 p-4">
+      <div class="flex items-start justify-between gap-3"><div class="min-w-0"><h3 class="truncate font-semibold" x-text="c.channel"></h3><p class="mt-1 text-xs text-slate-400" x-text="probeLabel(c.active_health_probe)+' health probe'"></p></div><span class="shrink-0 rounded-full px-2.5 py-1 text-xs" :class="badge(c.state)" x-text="label(c)"></span></div>
+      <div class="mt-4 grid grid-cols-2 gap-y-3 text-sm">
+        <div><p class="text-xs text-slate-500">TTFT</p><p class="mt-1 tabular-nums" x-text="number(c.ttft,2,' s')"></p></div>
+        <div><p class="text-xs text-slate-500">Throughput</p><p class="mt-1 tabular-nums" x-text="number(c.tps,1,' tok/s')"></p></div>
+        <div><p class="text-xs text-slate-500">Health success</p><p class="mt-1 tabular-nums" x-text="typeof c.sample_count==='number' && c.sample_count>0 && typeof c.success==='number' ? (c.success*100).toFixed(0)+'%' : '—'"></p></div>
+        <div><p class="text-xs text-slate-500">Observed samples</p><p class="mt-1 tabular-nums" x-text="Number.isInteger(c.sample_count)?c.sample_count:'—'"></p></div>
+        <div><p class="text-xs text-slate-500">Estimated price</p><p class="mt-1 tabular-nums" x-text="money(c.effective_cost_cny)+' / 1M'"></p></div>
+        <div><p class="text-xs text-slate-500">Sticky sessions</p><p class="mt-1 tabular-nums" x-text="c.sticky||0"></p></div>
+      </div>
+      <p x-show="c.fail_reason" class="mt-3 truncate text-xs text-red-300" :title="c.fail_reason" x-text="c.fail_reason"></p>
+      <div class="mt-4 flex flex-wrap gap-2"><button class="control text-xs" @click="action(selectedModel,c,'probe')">探测</button><button class="control text-xs" @click="action(selectedModel,c,c.disabled?'enable':'disable')" x-text="c.disabled?'启用':'禁用'"></button><button class="control text-xs" @click="action(selectedModel,c,'recover')">恢复</button></div>
+    </article></template></div>
+    <div x-show="!selectedChannels().length" class="rounded-lg border border-dashed border-slate-700 p-6 text-center text-sm text-slate-400">选择有状态数据的模型以查看 provider 指标。</div>
+  </section>
+  <section id="performance" class="scroll-mt-6 grid gap-5 xl:grid-cols-2" aria-label="Benchmark and live completion charts">
+    <article class="panel p-5 sm:p-6" aria-labelledby="benchmark-title">
+      <div class="flex flex-wrap items-start justify-between gap-3"><div><p class="eyebrow">Published benchmark</p><h2 id="benchmark-title" class="mt-1 text-lg font-semibold">路由策略对比</h2></div><span x-show="benchmark.date" class="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300" x-text="benchmark.date"></span></div>
+      <template x-if="benchmark.model"><div class="mt-3 rounded-lg bg-slate-950/50 p-3 text-xs text-slate-300"><span class="text-slate-500">Benchmark model</span> <strong class="ml-1" x-text="benchmark.model"></strong><span class="mx-2 text-slate-600">·</span><span class="text-slate-500">Baseline</span> <strong class="ml-1" x-text="benchmark.baseline||'—'"></strong><span class="mx-2 text-slate-600">·</span><span class="text-slate-500">Selection</span> <strong class="ml-1" x-text="benchmark.selection||'—'"></strong><p class="mt-2 text-slate-500">已发布样本，与上方实时模型和日志分开展示。</p></div></template>
+      <div x-show="benchmarkError" role="status" class="mt-4 rounded-lg border border-amber-900 bg-amber-950/20 p-3 text-sm text-amber-200" x-text="benchmarkError"></div>
+      <div x-show="benchmark.arms && benchmark.arms.length" class="mt-5 space-y-4"><div class="axis"><span>完成率</span><span>0%</span><span>50%</span><span>100%</span></div><template x-for="arm in benchmark.arms" :key="arm.label"><div class="rounded-lg border border-slate-800 p-3">
+        <div class="flex items-center justify-between gap-3"><h3 class="font-medium" x-text="arm.label"></h3><span class="tabular-nums text-sm font-semibold" x-text="arm.completed+' / '+arm.total+' completed'"></span></div>
+        <div class="metric-track mt-2" role="img" :aria-label="arm.label+' completion rate '+benchmarkRate(arm)+' percent"><div class="metric-fill" :style="'width:'+benchmarkRate(arm)+'%'"></div></div>
+        <div class="mt-3 grid grid-cols-3 gap-2 text-xs"><div><span class="block text-slate-500">Completion</span><strong class="mt-1 block" x-text="benchmarkRate(arm)+'%'"></strong></div><div><span class="block text-slate-500">Median TTFT</span><strong class="mt-1 block" x-text="number(arm.median_ttft_s,2,' s')"></strong></div><div><span class="block text-slate-500">Median duration</span><strong class="mt-1 block" x-text="number(arm.median_duration_s,2,' s')"></strong></div></div>
+      </div></template></div>
+      <p x-show="benchmark.arms && !benchmark.arms.length && !benchmarkError" class="mt-5 rounded-lg border border-dashed border-slate-700 p-5 text-sm text-slate-400">暂无已发布 benchmark 数据。</p>
+      <div x-show="benchmark.samples && benchmark.samples.length" class="mt-5 border-t border-slate-800 pt-4"><h3 class="text-sm font-medium">样本明细 <span class="text-xs font-normal text-slate-500" x-text="'· '+benchmark.samples.length+' requests'"></span></h3><div class="mt-2 max-h-56 overflow-auto"><table class="w-full text-left text-xs"><thead class="sticky top-0 bg-slate-900 text-slate-400"><tr><th class="py-2 pr-2">Pair</th><th class="py-2 pr-2">Arm</th><th class="py-2 pr-2">Result</th><th class="py-2 pr-2 text-right">TTFT</th><th class="py-2 text-right">Duration</th></tr></thead><tbody><template x-for="(sample,i) in benchmark.samples" :key="sample.pair+'-'+i"><tr class="border-t border-slate-800"><td class="py-2 pr-2" x-text="sample.pair"></td><td class="py-2 pr-2" x-text="sample.arm"></td><td class="py-2 pr-2" :class="sample.completed?'text-slate-200':'text-amber-200'" x-text="sample.completed?'Completed':'Incomplete'"></td><td class="py-2 pr-2 text-right tabular-nums" x-text="number(sample.ttft_s,2,'s')"></td><td class="py-2 text-right tabular-nums" x-text="number(sample.duration_s,2,'s')"></td></tr></template></tbody></table></div></div>
+    </article>
+    <article class="panel p-5 sm:p-6" aria-labelledby="live-title">
+      <div><p class="eyebrow">Live request logs</p><h2 id="live-title" class="mt-1 text-lg font-semibold">推理请求完成率</h2><p class="mt-1 text-xs text-slate-400">所选模型的 reasoning 请求，按策略分组</p></div>
+      <div x-show="selectedModel && liveGroups().length" class="mt-5 space-y-5"><template x-for="group in liveGroups()" :key="group.strategy"><div>
+        <div class="mb-2 flex items-baseline justify-between gap-3"><h3 class="text-sm font-medium" x-text="group.strategy"></h3><span class="text-xs tabular-nums text-slate-300" x-text="group.reasoningCompleted+' / '+group.reasoningTotal+' reasoning completed · '+group.rate+'%'"></span></div>
+        <div class="metric-track" role="img" :aria-label="group.strategy+': '+group.reasoningCompleted+' of '+group.reasoningTotal+' reasoning requests completed ('+group.rate+' percent)'"><div class="metric-fill" :style="'width:'+group.rate+'%'"></div></div>
+        <div class="axis mt-1"><span>0%</span><span>50%</span><span>100%</span></div>
+        <p x-show="group.excluded" class="mt-2 text-[11px] text-slate-500" x-text="group.excluded+' excluded from denominator (HTTP 499 or unknown booleans)'"></p>
+      </div></template></div>
+      <p x-show="!selectedModel" class="mt-5 rounded-lg border border-dashed border-slate-700 p-5 text-sm text-slate-400">选择模型后显示实时 reasoning 请求完成率。</p>
+      <p x-show="selectedModel && !liveGroups().length" class="mt-5 rounded-lg border border-dashed border-slate-700 p-5 text-sm text-slate-400">当前日志窗口没有可计入的 reasoning 请求。HTTP 499 与缺失 reasoning/completed 字段的数据不计入分母。</p>
+    </article>
+  </section>
+  <section id="activity" class="panel scroll-mt-6 p-5 sm:p-6" aria-labelledby="activity-title">
+    <div class="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div><p class="eyebrow">Request history</p><h2 id="activity-title" class="mt-1 text-lg font-semibold">最近请求</h2></div>
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="text-xs text-slate-400">模型
+          <select x-model="sessionModel" class="control"><option value="">选择模型</option><template x-for="model in modelNames()" :key="model"><option :value="model" x-text="model"></option></template></select>
+        </label>
+        <label class="text-xs text-slate-400">会话 <input x-model="sessionId" class="control w-40"></label>
+        <button x-show="sessionId&&sessionModel" @click="action(sessionModel,{},'unpin')" class="control text-xs">取消粘性</button>
+        <span class="text-xs text-slate-500" x-text="logs.length+' 条'"></span>
+      </div>
+    </div>
+    <div class="overflow-auto">
+      <table class="w-full min-w-[1050px] text-sm">
+        <thead class="text-xs text-slate-400"><tr>
+          <th class="py-2 text-left">时间</th><th class="text-left">模型</th><th class="text-left">渠道 / 重试轨迹</th>
+          <th class="text-right">重试</th><th class="text-right">TTFT</th><th class="text-right">TPS</th><th class="text-right">耗时</th>
+          <th class="text-right">请求成本 CNY</th><th class="text-left">策略</th><th class="text-right">结果</th>
+        </tr></thead>
+        <tbody>
+          <template x-for="(l,i) in logs.slice().reverse()" :key="l.time+'-'+i">
+            <tr class="border-t border-slate-800" :class="l.retries?'bg-amber-950/20':''">
+              <td class="py-2 text-slate-400" x-text="time(l.time)"></td><td x-text="l.model"></td>
+              <td x-text="(l.trace||[]).join(' → ')||l.channel"></td><td class="text-right" x-text="l.retries||0"></td>
+              <td class="text-right" x-text="number(l.ttft,2,'s')"></td><td class="text-right" x-text="number(l.tps,1)"></td>
+              <td class="text-right" x-text="number(l.duration,2,'s')"></td><td class="text-right" x-text="money(l.estimated_cost_cny)"></td>
+              <td x-text="l.strategy||'—'"></td><td class="text-right" :class="l.status<400?'text-slate-200':'text-amber-200'" x-text="l.status+(l.error?': '+l.error:'')"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </section>
 </main>
 <script>
 function dashboard() {
   return {
-    status: {}, logs: [], summary: {}, strategies: ['adaptive','speed_first','cost_first','strict_priority'],
+    status: {}, logs: [], summary: {}, benchmark: {}, benchmarkError: '', selectedModel: '', strategies: ['adaptive','speed_first','cost_first','strict_priority'],
     paused: false, connected: false, updated: '', error: '', apiKey: '', sessionId: '', sessionModel: '',
     streamAbort: null, resyncTimer: null, requestId: 0, importProvider: '', importUrl: '', importJson: '', preview: null, importBusy: false, importError: '',
     start() {
       try { this.apiKey = localStorage.getItem('llm-router-api-key') || '' } catch {}
-      this.refresh(); this.stream()
+      this.refresh(); this.loadBenchmark(); this.stream()
+    },
+    async loadBenchmark() {
+      try { this.benchmark = await this.json('/api/benchmark') }
+      catch (e) { this.benchmarkError = 'Benchmark unavailable: ' + e.message }
     },
     saveKey() {
       try { localStorage.setItem('llm-router-api-key', this.apiKey) } catch {}
-      this.streamAbort?.abort(); this.refresh(); this.stream()
+      this.streamAbort?.abort(); this.refresh(); this.loadBenchmark(); this.stream()
     },
     headers() { return this.apiKey ? {Authorization:'Bearer '+this.apiKey} : {} },
     async json(path, body) {
@@ -197,6 +195,7 @@ function dashboard() {
         const [status, logs, summary] = await Promise.all(['/api/status','/api/logs','/api/status?summary=1'].map(path => this.json(path)))
         if (id !== this.requestId) return
         this.status = status; this.logs = logs; this.summary = summary
+        if (!this.selectedModel) this.selectedModel = this.modelNames()[0] || ''
         if (!this.sessionModel && logs.length) this.sessionModel = logs[logs.length-1].model
         this.updated = new Date().toLocaleTimeString(); this.error = ''
       } catch (e) { if (id === this.requestId) this.error = e.message }
@@ -207,13 +206,12 @@ function dashboard() {
       while (!controller.signal.aborted) {
         try {
           const res = await fetch('/api/events',{headers:{...this.headers(),Accept:'text/event-stream'},signal:controller.signal})
-          if (!res.ok) throw new Error('events '+res.status)
-          this.connected = true; delay = 500; this.scheduleRefresh()
+          this.connected = true; delay = 500; if (!this.paused) this.scheduleRefresh()
           const reader = res.body.getReader(), decoder = new TextDecoder(); let buffer = ''
           while (!controller.signal.aborted) {
             const part = await reader.read(); if (part.done) break
             const frames = (buffer + decoder.decode(part.value,{stream:true})).split(/\r?\n\r?\n/); buffer = frames.pop()
-            if (this.paused) { this.scheduleRefresh(); continue }
+            if (this.paused) continue
             for (const frame of frames) {
               const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
               if (data) { try { this.event(JSON.parse(data)) } catch {} }
@@ -221,9 +219,15 @@ function dashboard() {
           }
         } catch (e) { if (controller.signal.aborted) return }
         if (controller.signal.aborted) return
-        this.connected = false; this.scheduleRefresh()
+        this.connected = false; if (!this.paused) this.scheduleRefresh()
         await new Promise(resolve => setTimeout(resolve,delay)); delay = Math.min(delay*2,10000)
       }
+    },
+    togglePause() {
+      if (this.paused) {
+        if (this.resyncTimer !== null) clearTimeout(this.resyncTimer)
+        this.resyncTimer = null
+      } else this.scheduleRefresh()
     },
     event(event) {
       if (event.type === 'strategy') {
@@ -233,13 +237,31 @@ function dashboard() {
       if (event.today_cost_cny != null) this.summary.today_cost_cny = event.today_cost_cny
       if (event.model && event.channel) {
         const row = this.status[event.model]?.find(row => row.channel === event.channel)
-        if (row) for (const key of ['state','disabled','cooldown','ttft','tps','success','sticky','fail_reason','effective_cost_cny']) {
+        if (row) for (const key of ['state','disabled','cooldown','ttft','tps','success','sticky','sample_count','fail_reason','effective_cost_cny']) {
           if (key in event) row[key] = event[key]
         }
       }
       this.scheduleRefresh()
     },
     modelStrategy(model) { return this.summary.model_strategies?.[model] ?? this.summary.default_strategy },
+    modelNames() { return [...new Set([...Object.keys(this.status), ...this.logs.map(log => log.model).filter(Boolean)])] },
+    selectedChannels() { return this.selectedModel ? (this.status[this.selectedModel] || []) : [] },
+    selectedLogs() { return this.logs.filter(log => log.model === this.selectedModel) },
+    healthyCount() { return this.selectedChannels().filter(channel => channel.state === 'closed' && !channel.disabled).length },
+    benchmarkRate(arm) { return arm.total > 0 ? Math.max(0, Math.min(100, arm.completed / arm.total * 100)) : 0 },
+    liveGroups() {
+      const groups = new Map()
+      for (const log of this.selectedLogs()) {
+        const strategy = log.strategy || 'unknown'
+        if (!groups.has(strategy)) groups.set(strategy, {strategy, reasoningCompleted:0, reasoningTotal:0, excluded:0})
+        const group = groups.get(strategy)
+        if (log.status === 499 || typeof log.completed !== 'boolean' || typeof log.reasoning !== 'boolean') { group.excluded++; continue }
+        if (!log.reasoning) continue
+        group.reasoningTotal++
+        if (log.completed) group.reasoningCompleted++
+      }
+      return [...groups.values()].filter(group => group.reasoningTotal > 0).map(group => ({...group, rate:Math.round(group.reasoningCompleted/group.reasoningTotal*100)}))
+    },
     async setStrategy(scope,target,strategy) {
       try { await this.json('/api/strategy',{scope,target,strategy}); await this.refresh() }
       catch (e) { await this.refresh(); alert(e.message) }
@@ -277,7 +299,7 @@ function dashboard() {
     probeClass(v) { return v === false ? 'rounded bg-blue-950 px-1 text-blue-300' : 'text-zinc-400' },
     badge(s) { return {closed:'bg-emerald-900 text-emerald-300','half-open':'bg-amber-900 text-amber-300',open:'bg-red-950 text-red-300',disabled:'bg-zinc-700 text-zinc-300'}[s] || 'bg-zinc-800 text-zinc-300' },
     label(c) { return c.state === 'open' ? 'Open · '+c.cooldown+'s' : {closed:'Healthy','half-open':'Half-Open',disabled:'Disabled'}[c.state] },
-    number(v,d,s='') { return typeof v === 'number' ? v.toFixed(d)+s : '—' },
+    number(v,d,s='') { return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d)+s : '—' },
     time(v) { return v ? new Date(v).toLocaleTimeString() : '—' },
   }
 }

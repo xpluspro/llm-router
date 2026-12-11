@@ -39,21 +39,24 @@ type entry struct {
 	TTFT            float64  `json:"ttft"`
 	TPS             float64  `json:"tps"`
 	Success         float64  `json:"success"`
+	SampleCount     int      `json:"sample_count"`
 	Sticky          int      `json:"sticky"`
 }
 type record struct {
-	Cost     *float64  `json:"estimated_cost_cny"`
-	Strategy string    `json:"strategy"`
-	Time     time.Time `json:"time"`
-	Model    string    `json:"model"`
-	Channel  string    `json:"channel"`
-	Retries  int       `json:"retries"`
-	Trace    []string  `json:"trace"`
-	TTFT     float64   `json:"ttft"`
-	TPS      float64   `json:"tps"`
-	Duration float64   `json:"duration"`
-	Status   int       `json:"status"`
-	Error    string    `json:"error,omitempty"`
+	Reasoning bool      `json:"reasoning"`
+	Completed bool      `json:"completed"`
+	Cost      *float64  `json:"estimated_cost_cny"`
+	Strategy  string    `json:"strategy"`
+	Time      time.Time `json:"time"`
+	Model     string    `json:"model"`
+	Channel   string    `json:"channel"`
+	Retries   int       `json:"retries"`
+	Trace     []string  `json:"trace"`
+	TTFT      float64   `json:"ttft"`
+	TPS       float64   `json:"tps"`
+	Duration  float64   `json:"duration"`
+	Status    int       `json:"status"`
+	Error     string    `json:"error,omitempty"`
 }
 type gateway struct {
 	pricingState
