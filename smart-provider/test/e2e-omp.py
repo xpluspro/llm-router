@@ -75,6 +75,9 @@ class Handler(BaseHTTPRequestHandler):
             if issue:
                 self.send_error(400, "Unexpected E2E request")
                 return
+            if reply.action == "disconnect":
+                self.close_connection = True
+                return  # Drop the socket before sending any HTTP response.
             if reply.action in ("balance", "quota", "rate"):
                 code = {"balance": "insufficient_balance", "quota": "quota_exceeded", "rate": "rate_limit_exceeded"}[reply.action]
                 body = json.dumps({"error": {"message": "request rejected", "code": code}}).encode()
@@ -214,14 +217,14 @@ def precommit(ui, relay):
     relay.plan.extend([Reply("primary", "empty"), Reply("middle", "error"), Reply("backup", "ok", "P1-SURVIVED")])
     ui.turn("An empty stop then stream error must fail over", "P1-SURVIVED")
     ui.see("最近出流 backup")
-    ui.command("/router status", r"2\s+middle\s+冷却")
+    ui.command("/router status", r"2\s+middle\s+就绪")
 
 
 def postcommit(ui, relay):
     relay.plan.append(Reply("primary", "error", "C1-PARTIAL"))
     ui.turn("Fail after content", "E2E upstream stream broke")
     ui.see("最近出流 primary")
-    ui.command("/router status", r"1\s+primary\s+冷却")
+    ui.command("/router status", r"1\s+primary\s+就绪")
 
 
 def cancel(ui, relay):
@@ -253,7 +256,15 @@ def sticky(ui, relay):
     ui.turn("Continue on the bound channel", "S2-STAYED")
 
 
-CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, sticky, deadlines)}
+def offline(ui, relay):
+    relay.plan.extend(Reply(channel, "disconnect") for channel in ("primary", "middle", "backup"))
+    relay.plan.append(Reply("primary", "ok", "ONLINE-AGAIN"))
+    ui.turn("Network unavailable", "未熔断")
+    ui.command("/router status", r"3\s+backup\s+就绪")
+    ui.turn("Network restored", "ONLINE-AGAIN")
+
+
+CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, sticky, deadlines, offline)}
 
 
 @contextmanager
@@ -271,7 +282,7 @@ def isolated(case):
         ids = ["primary", "backup"]
         if case == "balance":
             ids.insert(1, "alias")
-        elif case in ("precommit", "deadlines"):
+        elif case in ("precommit", "deadlines", "offline"):
             ids.insert(1, "middle")
         channels = [{"id": ch, "protocol": "openai", "baseUrl": f"http://127.0.0.1:{relay.server_port}/v1",
                      "apiKeyEnv": "E2E_" + ("primary" if ch == "alias" else ch).upper(), "upstreamModel": ch} for ch in ids]

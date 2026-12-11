@@ -30,6 +30,22 @@ export interface ChannelConfig {
 }
 export type HeadersReceived = (headers: Record<string, string | null>, status?: number) => void;
 
+/** True only for transport rejection before headers, not caller cancellation or HTTP errors. */
+export function isPreResponseTransportFailure(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "preResponseTransportFailure" in error && error.preResponseTransportFailure === true;
+}
+
+// Custom fetch implementations may reject with an SDK HTTP error instead of returning a Response.
+function httpErrorStatus(error: unknown, depth = 0): number | undefined {
+  if (!error || typeof error !== "object" || depth > 6) return;
+  const { errorStatus, status, statusCode, response, cause } = error as Record<string, unknown>;
+  for (const value of [errorStatus, status, statusCode]) {
+    const code = typeof value === "string" && /^\d{3}$/.test(value) ? Number(value) : value;
+    if (typeof code === "number" && Number.isInteger(code) && code >= 100 && code <= 599) return code;
+  }
+  return httpErrorStatus(response, depth + 1) ?? httpErrorStatus(cause, depth + 1);
+}
+
 
 const AUTH_HEADER_NAMES: Record<string, true> = {
   authorization: true,
@@ -127,6 +143,7 @@ export function openAttempt(
   const transport = options.fetch ?? fetch;
   const stop = new AbortController();
   let sent = false;
+  let headersSeen = false;
   let rejectedStatus: number | undefined;
   let rejection: (Error & { status?: number }) | undefined;
   function rejectAttempt(kind: Failure["kind"], status?: number) {
@@ -152,15 +169,31 @@ export function openAttempt(
       if (sent && !rejection) rejectAttempt("other", rejectedStatus);
       if (rejection) throw rejection;
       sent = true;
-      const response = await transport(input, init);
-      if (response.ok) return response;
+      let response: Response;
+      try {
+        response = await transport(input, init);
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        const status = httpErrorStatus(error);
+        if (status !== undefined) {
+          rejectAttempt(classifyFailure(error, undefined, status).kind, status);
+        } else {
+          // SDKs may wrap this error, drop its cause, or report only an abort event.
+          // Keep only the boundary fact, never a fetch message containing a key or URL.
+          rejection = Object.assign(new Error("Transport failed before HTTP response"), { preResponseTransportFailure: true });
+          stop.abort(rejection);
+        }
+        throw rejection;
+      }
       const status = response.status;
-      rejectedStatus = status;
+      headersSeen = true;
       const headers: Record<string, string> = Object.create(null);
       response.headers.forEach((value, name) => {
         if (AUTH_HEADER_NAMES[name.toLowerCase()] !== true) headers[name] = value;
       });
       onHeaders(headers, status);
+      if (response.ok) return response;
+      rejectedStatus = status;
       const body = status === 402 ? undefined : await errorBody(response).catch(() => undefined);
       const { kind } = classifyFailure(body, undefined, status);
       if (kind !== "other") {
@@ -188,7 +221,12 @@ export function openAttempt(
       responseModel: Model<Api> | undefined,
       signal: AbortSignal | undefined,
     ) => {
-      onHeaders(response.headers, response.status);
+      if (!headersSeen) {
+        headersSeen = true;
+        const headers = { ...response.headers };
+        for (const name of Object.keys(headers)) if (AUTH_HEADER_NAMES[name.toLowerCase()] === true) delete headers[name];
+        onHeaders(headers, response.status);
+      }
       await options.onResponse?.(response, responseModel, signal);
     },
   };
@@ -216,8 +254,13 @@ export function openAttempt(
         if (rejection && event.type === "error") {
           yield { type: "error", reason: "error", error: {
             ...event.error, stopReason: "error", errorStatus: rejection.status, errorId: rejection.status,
+            ...(isPreResponseTransportFailure(rejection) && { preResponseTransportFailure: true }),
             errorMessage: rejection.message, errorClassificationMessage: rejection.message,
           } } as const;
+          return;
+        }
+        if (event.type === "error" && rejectedStatus !== undefined && event.error.errorStatus !== rejectedStatus) {
+          yield { ...event, error: { ...event.error, errorStatus: rejectedStatus } };
           return;
         }
         yield event;

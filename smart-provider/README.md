@@ -27,21 +27,22 @@ Select `router/gpt-6.1-sol`, `router/gpt-6.2-astra` or `router/gemini-4-neon`. B
 | GPT 3 | cctq-exp | `https://www.cctq.ai/v1` | `CCTQ_GPT_EXP_API_KEY` |
 | GPT 4 | micu | `https://www.micuapi.ai/v1` | `MICU_GPT_API_KEY` |
 | Gemini 1 | 4zapi | `https://4zapi.com/v1` | `FOURZAPI_API_KEY` |
-| Gemini 2 | micu-gemini | `https://www.micuapi.ai/v1` | `MICU_GEMINI_API_KEY` |
 
 Provide keys through the environment available to omp (or its private `.env`), never in this profile. Remove channels you do not have access to or whose group does not offer the selected model. Separate key variables keep a balance pause in one group from pausing other groups at the same endpoint. MICU channels send the required `User-Agent: codex_cli_rs/0.77.0` through the per-channel `headers` setting; credential headers are filtered so authentication still comes only from `apiKeyEnv`.
 
-The static profile uses a 272,000-token context budget and an 8,192-token output limit; adjust these downward if your channel's advertised limits are smaller. Both Gemini channels set `headerTimeoutMs` to `45000`. GPT channels leave the default header deadline unchanged. All three model entries enable reasoning and therefore retain the separate 45-second base first-content deadline.
+The static profile uses a 272,000-token context budget and an 8,192-token output limit; adjust these downward if your channel's advertised limits are smaller. The 4zapi channel sets `headerTimeoutMs` to `45000`. GPT channels leave the default header deadline unchanged. All three model entries enable reasoning and therefore retain the separate 45-second base first-content deadline.
 
 ## Routing a turn
 
 The first healthy channel in configuration order receives the request. The extension buffers startup events until the stream contains text, thinking or a tool call. An empty termination or a pre-output failure advances to the next candidate. After the first semantic event the turn stays on its channel. Pressing Esc cancels the upstream request.
 
-The response-header deadline defaults to 10 seconds. Set a channel's optional `headerTimeoutMs` to a positive integer in milliseconds to override it. The first semantic event has a separate deadline of 20 seconds for standard models and 45 seconds for reasoning models, plus 4 seconds per full 10,000 estimated input tokens, up to 120 seconds. Both deadlines start with the attempt; increasing the header deadline does not extend the first-content deadline. A successful backup turn above 8,000 input tokens binds the session to that channel for 20 minutes of inactivity.
+Standard channels allow 10 seconds for response headers; reasoning channels use their first-output budget unless `headerTimeoutMs` is set. The first semantic event has a separate deadline of 20 seconds for standard models and 45 seconds for reasoning models, plus 4 seconds per full 10,000 estimated input tokens, up to 120 seconds. Both deadlines start with the attempt. A successful backup turn above 8,000 input tokens binds the session to that channel for 20 minutes of inactivity.
+
+Network failures, local deadlines, request errors and ambiguous gateway failures can move a turn to a backup without opening a circuit. If all attempts fail, the router reports each channel’s HTTP status or failure stage. After restoring connectivity you can retry immediately. Credential refusals, rate limits, quota and explicit billing faults still affect channel health.
 
 A completed stream producing at least 30 tokens over at least one second is eligible for throughput sampling. At or below 15 tokens/s, the completed response is preserved and the channel cools for 120 seconds. Reported token usage and observed stream timing describe the upstream interface. A relay may account for hidden reasoning or buffer output.
 
-Recovery uses traffic as its trigger. Before returning to an expired channel, the extension requests a short response with a random nonce and an eight-second deadline. The output limit is five tokens, or 25 for reasoning models. A failed recovery extends cooldown up to ten minutes. A healthy long-context session binding takes precedence over recovery of a higher-priority channel.
+Recovery uses traffic as its trigger. Before returning to an expired channel, the extension requests a short response with a random nonce and the model's normal short-prompt first-output deadline. The output limit is five tokens, or 25 for reasoning models. A local connection failure during a probe does not extend the cooldown. A healthy long-context session binding takes precedence over recovery of a higher-priority channel.
 
 Use `/router-status` to inspect cooldown, recent throughput and the current session's channel binding. In-memory state lasts for the omp process. Independent terminal processes have separate state.
 
@@ -57,5 +58,5 @@ bun test test/index.test.ts test/router.test.ts test/adapters.test.ts
 
 If Bun is not installed separately, use the Bun runtime embedded in the omp binary: `BUN_BE_BUN=1 omp test test/index.test.ts test/router.test.ts test/adapters.test.ts`.
 
-These checks use virtual timers and loopback HTTP servers, not relay credentials or live API calls. They cover configuration validation, the unchanged ten-second default, a forty-five-second channel override, independent first-content timeouts, failover, and channel-specific safe headers with credential isolation.
+These checks use virtual timers and loopback HTTP servers. They cover independent deadlines, immediate reconnection after shared failures, failover, and channel-specific safe headers with credential isolation.
 

@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { openAttempt, type ChannelConfig } from "../src/adapters";
+import { isPreResponseTransportFailure, openAttempt, type ChannelConfig } from "../src/adapters";
 import { classifyFailure } from "../src/failure.js";
 const model = {
   id: "logical",
@@ -44,6 +44,7 @@ test("OpenAI Responses uses the channel key and reports response headers", async
   let requestHeaders: IncomingHttpHeaders = {};
   let requestBody = "";
   let receivedHeaders: Record<string, string | null> | undefined;
+  let headerCalls = 0;
   const server = createServer((request, response) => {
     requestUrl = request.url ?? "";
     requestAuthorization = request.headers.authorization;
@@ -52,7 +53,7 @@ test("OpenAI Responses uses the channel key and reports response headers", async
     request.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     request.on("end", () => {
       requestBody = Buffer.concat(chunks).toString("utf8");
-      response.writeHead(200, { "content-type": "text/event-stream", "x-response-ready": "yes" });
+      response.writeHead(200, { "content-type": "text/event-stream", "x-response-ready": "yes", "set-cookie": "fixture-cookie" });
       response.end('data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}\n\n');
     });
   });
@@ -74,7 +75,7 @@ test("OpenAI Responses uses the channel key and reports response headers", async
         maxTokens: 23,
         headers: { authorization: "caller-secret", "x-api-key": "caller-secret", "x-request-id": "safe-header" },
       },
-      (headers) => { receivedHeaders = headers; },
+      (headers) => { headerCalls++; receivedHeaders = headers; },
     );
     let failureMessage = "";
     try {
@@ -93,6 +94,8 @@ test("OpenAI Responses uses the channel key and reports response headers", async
     assert.equal(requestBody.includes("caller-secret"), false);
     assert.match(requestBody, /"max_output_tokens":23/);
     assert.equal(receivedHeaders?.["x-response-ready"], "yes");
+    assert.equal(headerCalls, 1);
+    assert.equal(receivedHeaders?.["set-cookie"], undefined);
   } finally {
     if (original === undefined) delete process.env.SMART_PROVIDER_TEST_KEY;
     else process.env.SMART_PROVIDER_TEST_KEY = original;
@@ -137,6 +140,8 @@ test("native HTTP adapters surface one rejection with its Retry-After or billing
       assert.equal(metadata?.status, 429, api);
       assert.equal(metadata?.headers["retry-after"], "12", api);
       assert.equal(terminal?.reason, "error", api);
+      assert.equal(terminal.error.errorStatus, 429, api);
+      assert.equal(isPreResponseTransportFailure(terminal.error), false, api);
       assert.doesNotMatch(terminal.error.errorMessage ?? "", /private diagnostic/);
       const failure = classifyFailure(terminal.error, metadata.headers, metadata.status);
       assert.deepEqual(failure, kind === "balance" ? { kind } : { kind, retryAfterMs: 12000 }, api);
@@ -181,6 +186,60 @@ test("one attempt does not resend an empty chat turn or a transient Responses fa
         assert.equal(terminal?.type, "error");
         assert.equal(terminal.error.errorStatus, 503);
       }
+    }
+  } finally {
+    if (original === undefined) delete process.env[apiKeyEnv];
+    else process.env[apiKeyEnv] = original;
+  }
+});
+
+test("fetch failures retain their origin across SDK wrappers without exposing credentials", async () => {
+  const apiKeyEnv = "SMART_PROVIDER_TRANSPORT_FIXTURE";
+  const original = process.env[apiKeyEnv];
+  process.env[apiKeyEnv] = "private-fixture";
+  try {
+    for (const [protocol, api] of [
+      ["openai", "openai-completions"], ["openai", "openai-responses"],
+      ["anthropic", "anthropic-messages"], ["google", "google-generative-ai"],
+    ] as const) {
+      let calls = 0;
+      let headers = 0;
+      const stream = openAttempt(channel({ protocol, api, apiKeyEnv }), model, context, {
+        fetch: async () => { calls++; throw new TypeError("fetch failed: private-fixture"); },
+      }, () => { headers++; });
+      let terminal;
+      for await (const event of stream) if (event.type === "error") terminal = event;
+      assert.equal(terminal?.reason, "error", api);
+      assert.equal(isPreResponseTransportFailure(terminal.error), true, api);
+      assert.equal(terminal.error.errorStatus, undefined, api);
+      assert.doesNotMatch(JSON.stringify(terminal.error), /private-fixture/);
+      assert.equal(headers, 0, api);
+      assert.equal(calls, 1, api);
+    }
+  } finally {
+    if (original === undefined) delete process.env[apiKeyEnv];
+    else process.env[apiKeyEnv] = original;
+  }
+});
+
+test("HTTP errors remain upstream faults, including when fetch wraps the response status", async () => {
+  const apiKeyEnv = "SMART_PROVIDER_HTTP_FIXTURE";
+  const original = process.env[apiKeyEnv];
+  process.env[apiKeyEnv] = "private-fixture";
+  try {
+    for (const wrapped of [false, true]) {
+      const stream = openAttempt(channel({ apiKeyEnv }), model, context, {
+        fetch: async () => {
+          if (wrapped) throw new Error("SDK error", { cause: { response: { status: 403 }, code: "insufficient_balance" } });
+          return Response.json({ error: { message: "Invalid request" } }, { status: 422 });
+        },
+      }, onHeaders);
+      let terminal;
+      for await (const event of stream) if (event.type === "error") terminal = event;
+      assert.equal(terminal?.reason, "error");
+      assert.equal(terminal.error.errorStatus, wrapped ? 403 : 422);
+      assert.equal(classifyFailure(terminal.error).kind, wrapped ? "balance" : "other");
+      assert.equal(isPreResponseTransportFailure(terminal.error), false);
     }
   } finally {
     if (original === undefined) delete process.env[apiKeyEnv];

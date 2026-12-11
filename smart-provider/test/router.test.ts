@@ -4,7 +4,7 @@ import type { AssistantMessage, AssistantMessageEvent, Context, Model, SimpleStr
 import type { ChannelConfig, openAttempt } from "../src/adapters.js";
 import type { ChannelsConfig } from "../src/index.js";
 import { createRoutedStream, estimateInputTokens, firstContentTimeoutMs, recoverBalance } from "../src/router.js";
-import { INITIAL_FAULT_COOLDOWN_MS, RouterState, STICKY_TTL_MS } from "../src/state.js";
+import { RouterState, STICKY_TTL_MS } from "../src/state.js";
 
 const model = { id: "logical", api: "openai-completions", provider: "smart-provider", reasoning: false } as Model;
 const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
@@ -107,9 +107,33 @@ test("empty precommit success discards buffered starts and retries; terminal res
   assert.deepEqual(h.calls.map((call) => call.channel.id), ["primary", "backup"]);
   assert.equal(events.filter((event) => event.type === "start").length, 1);
   assert.equal((await stream.result()).model, "backup");
-  assert.equal(h.state.cooldownRemaining("logical", "primary", 0), INITIAL_FAULT_COOLDOWN_MS);
+  assert.equal(h.state.needsProbe("logical", "primary"), false);
   assert.equal(h.clock.timers.size, 0);
 });
+
+for (const [label, error, expected] of [
+  ["offline transport", { preResponseTransportFailure: true }, /连接失败/],
+  ["shared invalid request", { errorStatus: 400 }, /HTTP 400/],
+  ["shared gateway outage", { errorStatus: 502 }, /HTTP 502/],
+  ["local SDK failure", new TypeError("private request details"), /SDK 错误/],
+] as const) {
+  test(`${label} fails this turn, not the next one`, async () => {
+    let restored = false;
+    const h = harness(async function* (attempt) {
+      if (!restored) throw error;
+      yield* successful(attempt);
+    });
+    const routes = [primary, backup, { ...backup, id: "third" }];
+    const first = await h.route(model, context, {}, config(routes)).result();
+    assert.match(first.errorMessage!, expected);
+    assert.doesNotMatch(first.errorMessage!, /private request details/);
+    assert.deepEqual(h.calls.map(c => c.channel.id), routes.map(c => c.id));
+    for (const channel of routes) assert.equal(h.state.needsProbe("logical", channel.id), false);
+    restored = true;
+    assert.equal((await h.route(model, context, {}, config(routes)).result()).model, "primary");
+    assert.equal(h.calls.length, 4);
+  });
+}
 
 test("balance blocks a credential across models without probes until an explicit successful check", async () => {
   const h = harness(async function* (attempt) {
@@ -347,7 +371,7 @@ test("recovery probes are demand-only, single-flight, tiny, and stop at the firs
   assert.equal(h.clock.timers.size, 0);
 });
 
-test("reasoning probe uses twenty-five tokens, times out at eight seconds and doubles cooldown", async () => {
+test("reasoning probe uses the normal first-output budget and its local timeout does not extend cooldown", async () => {
   const wait = Promise.withResolvers<void>();
   const reasoning = { ...primary, isReasoning: true };
   const h = harness(async function* (attempt) {
@@ -358,11 +382,12 @@ test("reasoning probe uses twenty-five tokens, times out at eight seconds and do
   const result = collect(h.route(model, context, {}, config([reasoning, backup]), "s"));
   await flush();
   assert.equal(h.calls[0]!.options.maxTokens, 25);
-  await h.clock.advance(7_999);
+  await h.clock.advance(44_999);
   assert.equal(h.calls.length, 1);
   await h.clock.advance(1);
   assert.equal((await result).at(-1)?.type, "done");
-  assert.equal(h.state.cooldownRemaining("logical", "primary", 8_000), 120_000);
+  assert.equal(h.state.cooldownRemaining("logical", "primary", h.clock.time), 0);
+  assert.equal(h.state.snapshot("logical", [primary], h.clock.time)[0]!.state, "awaiting probe");
   assert.equal(h.clock.timers.size, 0);
   assert.equal(h.calls[0]!.options.signal!.aborted, true);
   wait.resolve();

@@ -101,17 +101,6 @@
           "upstreamModel": "gemini-4-neon",
           "isReasoning": true,
           "headerTimeoutMs": 45000
-        },
-        {
-          "id": "micu-gemini",
-          "protocol": "openai",
-          "api": "openai-completions",
-          "baseUrl": "https://www.micuapi.ai/v1",
-          "apiKeyEnv": "MICU_GEMINI_API_KEY",
-          "upstreamModel": "gemini-4-neon",
-          "headers": { "User-Agent": "codex_cli_rs/0.77.0" },
-          "isReasoning": true,
-          "headerTimeoutMs": 45000
         }
       ],
       "contextWindow": 272000,
