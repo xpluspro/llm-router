@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { openAttempt, type ChannelConfig } from "../src/adapters";
+import { classifyFailure } from "../src/failure.js";
 const model = {
   id: "logical",
   name: "Logical",
@@ -94,6 +95,92 @@ test("OpenAI Responses uses the channel key and reports response headers", async
     const closed = Promise.withResolvers<void>();
     server.close((error) => error ? closed.reject(error) : closed.resolve());
     await closed.promise;
+  }
+});
+
+test("native HTTP adapters surface one rejection with its Retry-After or billing code", async () => {
+  const apiKeyEnv = "SMART_PROVIDER_LOOPBACK_QUOTA_KEY";
+  const original = process.env[apiKeyEnv];
+  let requests = 0;
+  let code = "";
+  const server = createServer((request, response) => {
+    requests++;
+    request.resume();
+    response.writeHead(429, { "content-type": "application/json", "Retry-After": "12" });
+    response.end(JSON.stringify({ error: { code, message: "Request rejected (private diagnostic)" } }));
+  });
+  const listening = Promise.withResolvers<void>();
+  server.once("error", listening.reject);
+  server.listen(0, "127.0.0.1", listening.resolve);
+  await listening.promise;
+  try {
+    process.env[apiKeyEnv] = "local-fixture";
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    for (const [protocol, api, machineCode, kind] of [
+      ["openai", "openai-completions", "", "rate"],
+      ["openai", "openai-responses", "insufficient_balance", "balance"],
+      ["anthropic", "anthropic-messages", "insufficient_quota", "quota"],
+      ["google", "google-generative-ai", "", "rate"],
+    ] as const) {
+      const before = requests;
+      code = machineCode;
+      let metadata: { headers: Record<string, string | null>; status?: number } | undefined;
+      let terminal;
+      const stream = openAttempt(channel({ protocol, api, apiKeyEnv, baseUrl }), model, context,
+        { signal: AbortSignal.timeout(4_000) }, (headers, status) => { metadata = { headers, status }; });
+      for await (const event of stream) if (event.type === "error") terminal = event;
+      assert.equal(requests - before, 1, api);
+      assert.equal(metadata?.status, 429, api);
+      assert.equal(metadata?.headers["retry-after"], "12", api);
+      assert.equal(terminal?.reason, "error", api);
+      assert.doesNotMatch(terminal.error.errorMessage ?? "", /private diagnostic/);
+      const failure = classifyFailure(terminal.error, metadata.headers, metadata.status);
+      assert.deepEqual(failure, kind === "balance" ? { kind } : { kind, retryAfterMs: 12000 }, api);
+    }
+  } finally {
+    if (original === undefined) delete process.env[apiKeyEnv];
+    else process.env[apiKeyEnv] = original;
+    server.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    server.close((error) => error ? closed.reject(error) : closed.resolve());
+    await closed.promise;
+  }
+});
+
+test("one attempt does not resend an empty chat turn or a transient Responses failure", async () => {
+  const apiKeyEnv = "SMART_PROVIDER_REPLAY_TEST_KEY";
+  const original = process.env[apiKeyEnv];
+  process.env[apiKeyEnv] = "fixture";
+  try {
+    for (const api of ["openai-completions", "openai-responses"] as const) {
+      let requests = 0;
+      const emptyChat = api === "openai-completions";
+      const stream = openAttempt(channel({ api, apiKeyEnv }), model, context, {
+        signal: AbortSignal.timeout(3_000),
+        fetch: async () => {
+          requests++;
+          return emptyChat ? new Response([
+            'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}',
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+            "data: [DONE]", "",
+          ].join("\n\n"), { headers: { "content-type": "text/event-stream" } })
+            : Response.json({ error: { message: "Busy" } }, { status: 503 });
+        },
+      }, onHeaders);
+      let terminal;
+      for await (const event of stream) if (event.type === "done" || event.type === "error") terminal = event;
+      assert.equal(requests, 1, api);
+      if (emptyChat) {
+        assert.equal(terminal?.type, "done");
+        assert.deepEqual(terminal.message.content, []);
+      } else {
+        assert.equal(terminal?.type, "error");
+        assert.equal(terminal.error.errorStatus, 503);
+      }
+    }
+  } finally {
+    if (original === undefined) delete process.env[apiKeyEnv];
+    else process.env[apiKeyEnv] = original;
   }
 });
 

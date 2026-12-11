@@ -1,3 +1,5 @@
+import type { Failure } from "./failure.js";
+
 export const STICKY_TTL_MS = 20 * 60_000;
 export const INITIAL_FAULT_COOLDOWN_MS = 60_000;
 export const MAX_PROBE_BACKOFF_MS = 600_000;
@@ -9,8 +11,16 @@ interface Health {
   cooldownUntil: number;
   cooldownMs: number;
   probeInFlight: boolean;
+  reason?: Failure["kind"];
   lastTps?: number;
   successCount: number;
+}
+
+function closeCircuit(health: Health): void {
+  health.open = false;
+  health.cooldownUntil = 0;
+  health.cooldownMs = 0;
+  health.reason = undefined;
 }
 
 interface StickyRoute {
@@ -21,6 +31,7 @@ interface StickyRoute {
 /** Health mutations are synchronous; only one request can acquire a half-open trial. */
 export class RouterState {
   private readonly channels = new Map<string, Health>();
+  private readonly balances = new Map<string, "blocked" | "checking" | "superseded">();
   private readonly sessions = new Map<string, Map<string, StickyRoute>>();
 
   private health(model: string, channelId: string): Health {
@@ -47,6 +58,29 @@ export class RouterState {
 
   needsProbe(model: string, channelId: string): boolean {
     return this.health(model, channelId).open;
+  }
+
+  isBalanceBlocked(apiKeyEnv: string): boolean {
+    return this.balances.has(apiKeyEnv);
+  }
+
+  beginBalanceCheck(apiKeyEnv: string): boolean {
+    if (this.balances.get(apiKeyEnv) !== "blocked") return false;
+    this.balances.set(apiKeyEnv, "checking");
+    return true;
+  }
+
+  endBalanceCheck(apiKeyEnv: string, success: boolean): void {
+    const state = this.balances.get(apiKeyEnv);
+    if (state !== "checking" && state !== "superseded") return;
+    if (success && state === "checking") this.balances.delete(apiKeyEnv);
+    else this.balances.set(apiKeyEnv, "blocked");
+  }
+
+  private blockBalance(apiKeyEnv: string): void {
+    const state = this.balances.get(apiKeyEnv);
+    // Keep the manual lease until its owner finishes, but ignore a stale success.
+    this.balances.set(apiKeyEnv, state === "checking" || state === "superseded" ? "superseded" : "blocked");
   }
 
   sticky(model: string, sessionId: string | undefined, now = Date.now()): string | undefined {
@@ -100,18 +134,35 @@ export class RouterState {
       this.invalidateSticky(model, channelId);
       health.revision++;
       health.open = true;
+      health.reason = undefined;
       health.cooldownMs = SLOW_CHANNEL_COOLDOWN_MS;
       health.cooldownUntil = now + health.cooldownMs;
     }
   }
 
-  recordFailure(model: string, channelId: string, now = Date.now()): void {
+  recordFailure(model: string, channelId: string, now = Date.now(), failure?: Failure, apiKeyEnv?: string): void {
+    this.fail(model, channelId, now, failure, apiKeyEnv, false);
+  }
+
+  private fail(model: string, channelId: string, now: number, failure: Failure | undefined, apiKeyEnv: string | undefined, probe: boolean): void {
     this.invalidateSticky(model, channelId);
     const health = this.health(model, channelId);
     health.revision++;
+    if (failure?.kind === "balance" && apiKeyEnv !== undefined) {
+      this.blockBalance(apiKeyEnv);
+      // The credential gate replaces any half-open circuit on the failing route.
+      closeCircuit(health);
+      return;
+    }
+    const limited = failure?.kind === "rate" || failure?.kind === "quota";
+    const fallback = probe || limited
+      ? Math.min(MAX_PROBE_BACKOFF_MS, Math.max(INITIAL_FAULT_COOLDOWN_MS, health.cooldownMs * 2))
+      : INITIAL_FAULT_COOLDOWN_MS;
     health.open = true;
-    health.cooldownMs = INITIAL_FAULT_COOLDOWN_MS;
-    health.cooldownUntil = now + health.cooldownMs;
+    health.reason = limited ? failure.kind : "other";
+    health.cooldownMs = (limited ? failure.retryAfterMs : undefined) ?? fallback;
+    // A concurrent response must not shorten an outstanding Retry-After deadline.
+    health.cooldownUntil = Math.max(health.cooldownUntil, now + health.cooldownMs);
   }
 
   beginProbe(model: string, channelId: string, now = Date.now()): number | undefined {
@@ -121,29 +172,34 @@ export class RouterState {
     return health.revision;
   }
 
-  endProbe(model: string, channelId: string, revision: number, success: boolean | undefined, now = Date.now()): void {
+  endProbe(model: string, channelId: string, revision: number, success: boolean | undefined, now = Date.now(), failure?: Failure, apiKeyEnv?: string): void {
     const health = this.health(model, channelId);
     health.probeInFlight = false;
-    if (health.revision !== revision || success === undefined) return;
-    health.revision++;
+    if (success === undefined) return;
+    if (health.revision !== revision) {
+      // The route lease is stale, but a provider's explicit balance fault still applies to its credential.
+      if (!success && failure?.kind === "balance" && apiKeyEnv !== undefined) this.blockBalance(apiKeyEnv);
+      return;
+    }
     if (success) {
-      health.open = false;
-      health.cooldownUntil = 0;
-      health.cooldownMs = 0;
+      health.revision++;
+      closeCircuit(health);
     } else {
-      health.cooldownMs = Math.min(MAX_PROBE_BACKOFF_MS, health.cooldownMs * 2);
-      health.cooldownUntil = now + health.cooldownMs;
+      this.fail(model, channelId, now, failure, apiKeyEnv, true);
     }
   }
 
-  snapshot(model: string, channels: readonly { id: string }[], now = Date.now()) {
-    return channels.map(({ id }) => {
+  snapshot(model: string, channels: readonly { id: string; apiKeyEnv?: string }[], now = Date.now()) {
+    return channels.map(({ id, apiKeyEnv }) => {
       const health = this.health(model, id);
-      const cooldown = this.cooldownRemaining(model, id, now);
+      const blocked = apiKeyEnv !== undefined && this.isBalanceBlocked(apiKeyEnv);
+      const cooldown = blocked ? 0 : Math.max(0, health.cooldownUntil - now);
+      const reason: Failure["kind"] | undefined = blocked ? "balance" : health.reason;
       return {
         model,
         channel: id,
-        state: health.probeInFlight ? "probing" : !health.open ? "ready" : cooldown > 0 ? "cooldown" : "awaiting probe",
+        state: blocked ? "balance" : !health.open ? "ready" : health.probeInFlight ? "probing" : cooldown > 0 ? "cooldown" : "awaiting probe",
+        reason,
         cooldown,
         tps: health.lastTps,
         success: health.successCount,

@@ -10,6 +10,7 @@ import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { classifyFailure, type Failure } from "./failure.js";
 
 export type ChannelProtocol = "openai" | "anthropic" | "google";
 
@@ -23,7 +24,7 @@ export interface ChannelConfig {
   /** OpenAI-compatible API variant. Use "openai-responses" for Responses. */
   api?: string;
 }
-export type HeadersReceived = (headers: Record<string, string | null>) => void;
+export type HeadersReceived = (headers: Record<string, string | null>, status?: number) => void;
 
 
 const AUTH_HEADER_NAMES: Record<string, true> = {
@@ -84,6 +85,28 @@ function channelModel(channel: ChannelConfig, model: Model): Model<Api> {
   } as Model<Api>;
 }
 
+// Inspect a bounded prefix of a rejection without consuming the SDK's copy. In
+// particular, an OpenAI error.code can be absent from the SDK's final errorMessage.
+async function errorBody(response: Response): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.clone().body!.getReader();
+  const decoder = new TextDecoder();
+  let remaining = 64 * 1024;
+  let text = "";
+  try {
+    while (remaining > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value.subarray(0, remaining), { stream: true });
+      remaining -= value.byteLength;
+    }
+    return text + decoder.decode();
+  } finally {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 /** Open one protocol-native attempt against the configured channel. */
 export function openAttempt(
   channel: ChannelConfig,
@@ -97,9 +120,60 @@ export function openAttempt(
   if (!apiKey) throw new Error(`Missing API key environment variable '${channel.apiKeyEnv}' for channel '${channel.id}'`);
 
   const model = channelModel(channel, virtualModel);
+  const transport = options.fetch ?? fetch;
+  const stop = new AbortController();
+  let sent = false;
+  let rejectedStatus: number | undefined;
+  let rejection: (Error & { status?: number }) | undefined;
+  function rejectAttempt(kind: Failure["kind"], status?: number) {
+    if (rejection) return;
+    const message = {
+      balance: "Insufficient balance", quota: "Quota exceeded", rate: "Rate limited",
+      other: status ? `Upstream request failed (HTTP ${status})` : "Upstream request failed; replay prevented",
+    }[kind];
+    rejection = Object.assign(new Error(message), { status });
+    stop.abort(rejection);
+  }
   const streamOptions = {
     ...options,
     apiKey,
+    signal: options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal,
+    // A WebSocket handshake bypasses fetch and doesn't expose HTTP rejection headers.
+    preferWebsockets: false,
+    // Let the router decide whether an empty completion warrants switching channels.
+    acceptEmptyResponse: true,
+    fetch: async (input: string | URL | Request, init?: RequestInit) => {
+      // Some protocol compatibility fallbacks replay immediately without notifying
+      // onProviderRetry. Never put a second copy of this attempt on the wire.
+      if (sent && !rejection) rejectAttempt("other", rejectedStatus);
+      if (rejection) throw rejection;
+      sent = true;
+      const response = await transport(input, init);
+      if (response.ok) return response;
+      const status = response.status;
+      rejectedStatus = status;
+      const headers: Record<string, string> = Object.create(null);
+      response.headers.forEach((value, name) => {
+        if (AUTH_HEADER_NAMES[name.toLowerCase()] !== true) headers[name] = value;
+      });
+      onHeaders(headers, status);
+      const body = status === 402 ? undefined : await errorBody(response).catch(() => undefined);
+      const { kind } = classifyFailure(body, undefined, status);
+      if (kind !== "other") {
+        // Responses, Anthropic and Google have retry loops independent of maxHttpAttempts.
+        // Stop their private signal before they schedule another billed request.
+        rejectAttempt(kind, status);
+        void response.body?.cancel().catch(() => undefined);
+        throw rejection;
+      }
+      return response;
+    },
+    onProviderRetry: (retry: Parameters<NonNullable<SimpleStreamOptions["onProviderRetry"]>>[0]) => {
+      // Some providers send their rejection in an SSE frame after HTTP 200.
+      if (rejection) return;
+      const { kind } = classifyFailure(retry.reason, undefined, retry.status);
+      rejectAttempt(kind, retry.status ?? rejectedStatus);
+    },
     // The router owns channel failover; don't add OpenAI Chat HTTP retries on top.
     maxHttpAttempts: 1,
     headers: withoutCredentials(options.headers),
@@ -108,20 +182,43 @@ export function openAttempt(
       responseModel: Model<Api> | undefined,
       signal: AbortSignal | undefined,
     ) => {
-      onHeaders(response.headers);
+      onHeaders(response.headers, response.status);
       await options.onResponse?.(response, responseModel, signal);
     },
   };
 
+  let events: AsyncIterable<AssistantMessageEvent>;
   switch (api) {
     case "openai-completions":
-      return streamOpenAICompletions(model as Parameters<typeof streamOpenAICompletions>[0], context, streamOptions);
+      events = streamOpenAICompletions(model as Parameters<typeof streamOpenAICompletions>[0], context, streamOptions);
+      break;
     case "openai-responses":
-      return streamOpenAIResponses(model as Parameters<typeof streamOpenAIResponses>[0], context, streamOptions);
+      events = streamOpenAIResponses(model as Parameters<typeof streamOpenAIResponses>[0], context, streamOptions);
+      break;
     case "anthropic-messages":
-      return streamAnthropic(model as Parameters<typeof streamAnthropic>[0], context, streamOptions);
+      events = streamAnthropic(model as Parameters<typeof streamAnthropic>[0], context, streamOptions);
+      break;
     case "google-generative-ai":
-      return streamGoogle(model as Parameters<typeof streamGoogle>[0], context, streamOptions);
+      events = streamGoogle(model as Parameters<typeof streamGoogle>[0], context, streamOptions);
+      break;
   }
+  // The SDK treats our transport stop as a caller abort. Expose the actual
+  // rejection instead, retaining any partial output but not the raw response body.
+  return (async function* () {
+    try {
+      for await (const event of events) {
+        if (rejection && event.type === "error") {
+          yield { type: "error", reason: "error", error: {
+            ...event.error, stopReason: "error", errorStatus: rejection.status, errorId: rejection.status,
+            errorMessage: rejection.message, errorClassificationMessage: rejection.message,
+          } } as const;
+          return;
+        }
+        yield event;
+      }
+    } catch (error) {
+      throw rejection ?? error;
+    }
+  })();
 }
 

@@ -3,7 +3,7 @@ import test from "node:test";
 import type { AssistantMessage, AssistantMessageEvent, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ChannelConfig, openAttempt } from "../src/adapters.js";
 import type { ChannelsConfig } from "../src/index.js";
-import { createRoutedStream, estimateInputTokens, firstContentTimeoutMs } from "../src/router.js";
+import { createRoutedStream, estimateInputTokens, firstContentTimeoutMs, recoverBalance } from "../src/router.js";
 import { INITIAL_FAULT_COOLDOWN_MS, RouterState, STICKY_TTL_MS } from "../src/state.js";
 
 const model = { id: "logical", api: "openai-completions", provider: "smart-provider", reasoning: false } as Model;
@@ -109,6 +109,28 @@ test("empty precommit success discards buffered starts and retries; terminal res
   assert.equal((await stream.result()).model, "backup");
   assert.equal(h.state.cooldownRemaining("logical", "primary", 0), INITIAL_FAULT_COOLDOWN_MS);
   assert.equal(h.clock.timers.size, 0);
+});
+
+test("balance blocks a credential across models without probes until an explicit successful check", async () => {
+  const h = harness(async function* (attempt) {
+    if (attempt.channel === primary && !attempt.options.maxTokens) throw new Error("insufficient balance");
+    yield* successful(attempt);
+  });
+  const spare = { ...backup, apiKeyEnv: "SPARE" };
+  const cfg = config([primary, spare]);
+  const first = h.route(model, context, {}, cfg);
+  assert.equal((await first.result()).model, spare.id);
+  await h.clock.advance(3600_000);
+  const other = { ...model, id: "other" };
+  const unavailable = await h.route(other, context, {}, { models: { other: config([primary]).models.logical! } }).result();
+  assert.match(unavailable.errorMessage!, /primary.*余额不足/);
+  assert.equal(h.calls.length, 2);
+  const msg = await recoverBalance(primary, model, {}, {state: h.state, now: h.clock.now, openAttempt: async function* (_c, _m, _ctx, options) {
+    assert.equal(options.maxTokens, 5);
+    yield { type: "text_delta", contentIndex: 0, delta: "OK", partial: message("primary") };
+  }});
+  assert.match(msg, /已恢复/);
+  assert.equal(h.state.isBalanceBlocked(primary.apiKeyEnv), false);
 });
 
 for (const kind of ["text_delta", "thinking_delta", "toolcall_start"] as const) {

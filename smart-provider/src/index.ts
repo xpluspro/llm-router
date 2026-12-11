@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { formatStatus, routedStream } from "./router.js";
+import { formatStatus, recoverBalance, routedStream } from "./router.js";
 import type { ChannelConfig, ChannelProtocol } from "./adapters.js";
 export type { ChannelConfig } from "./adapters.js";
 import { getState } from "./state.js";
@@ -201,7 +201,16 @@ export default function smartProviderExtension(pi: ExtensionAPI): void {
         await showStatus(args, ctx);
         return;
       }
-      ctx.ui.notify("Usage: /router [status]", "warning");
+      const [command, id, extra] = args.trim().split(/\s+/);
+      if (command === "recover" && id && !extra && ctx.model?.provider === PROVIDER) {
+        const channel = channels.models[ctx.model.id]?.channels.find(c => c.id === id);
+        if (channel) {
+          ctx.ui.notify(await recoverBalance(channel, ctx.model), "info");
+          refreshStatus(ctx);
+          return;
+        }
+      }
+      ctx.ui.notify("用法：/router status 或 /router recover <当前模型的渠道名>", "warning");
     },
   });
   pi.registerCommand("router-status", {

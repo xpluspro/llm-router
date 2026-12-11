@@ -11,6 +11,7 @@ import {
 import { openAttempt, type ChannelConfig } from "./adapters.js";
 import type { ChannelsConfig } from "./index.js";
 import { getState, type RouterState } from "./state.js";
+import { classifyFailure, type Failure } from "./failure.js";
 
 const HEADER_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 8_000;
@@ -79,16 +80,12 @@ export interface RouterRuntime {
   clearTimer: (timer: NodeJS.Timeout) => void;
 }
 
-/** Dependency boundary for isolated engines and deterministic, unbilled tests. */
-export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
+function createProbe(runtime: Partial<RouterRuntime>) {
   const open = runtime.openAttempt ?? openAttempt;
   const now = runtime.now ?? Date.now;
   const setTimer = runtime.setTimer ?? setTimeout;
   const clearTimer = runtime.clearTimer ?? clearTimeout;
-
-  async function probe(channel: ChannelConfig, model: Model, options: SimpleStreamOptions, state: RouterState): Promise<boolean> {
-    const lease = state.beginProbe(model.id, channel.id, now());
-    if (lease === undefined) return false;
+  return async function probe(channel: ChannelConfig, model: Model, options: SimpleStreamOptions): Promise<Failure | undefined> {
     const controller = new AbortController();
     const { promise: stopped, reject } = Promise.withResolvers<never>();
     void stopped.catch(() => undefined);
@@ -96,7 +93,8 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
     const onAbort = () => controller.abort(options.signal?.reason ?? new Error("Request aborted"));
     options.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimer(() => controller.abort(new Error("Recovery probe timed out")), PROBE_TIMEOUT_MS);
-    let success = false;
+    let headers: Record<string, string | null> | undefined;
+    let status: number | undefined;
     let iterator: AsyncIterator<AssistantMessageEvent> | undefined;
     try {
       if (options.signal?.aborted) onAbort();
@@ -109,27 +107,41 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         signal: controller.signal,
         maxTokens: (channel.isReasoning ?? model.reasoning) ? 25 : 5,
         reasoning: options.reasoning,
-      }, () => undefined)[Symbol.asyncIterator]();
+      }, (h, s) => { headers = h; status = s; })[Symbol.asyncIterator]();
       while (true) {
         const result = await Promise.race([iterator.next(), stopped]);
-        if (result.done || result.value.type === "error") break;
+        if (result.done) break;
+        if (result.value.type === "error") return classifyFailure(result.value.error, headers, status, now());
         if (result.value.type === "done") break;
-        if (meaningful(result.value)) {
-          success = true;
-          return true;
-        }
+        if (meaningful(result.value)) return undefined;
       }
-      return success;
-    } catch {
-      return false;
+      return { kind: "other" };
+    } catch (error) {
+      return classifyFailure(error, headers, status, now());
     } finally {
       clearTimer(timer);
       options.signal?.removeEventListener("abort", onAbort);
-      state.endProbe(model.id, channel.id, lease, options.signal?.aborted ? undefined : success, now());
       controller.abort();
       if (iterator?.return) void Promise.resolve(iterator.return()).catch(() => undefined);
     }
-  }
+  };
+}
+
+export async function recoverBalance(channel: ChannelConfig, model: Model, options: SimpleStreamOptions = {}, runtime: Partial<RouterRuntime> = {}): Promise<string> {
+  const state = runtime.state ?? getState();
+  if (!state.isBalanceBlocked(channel.apiKeyEnv)) return `${channel.id} 未因余额不足暂停`;
+  if (!state.beginBalanceCheck(channel.apiKeyEnv)) return `${channel.id} 正在复检`;
+  const failure = await createProbe(runtime)(channel, model, options);
+  state.endBalanceCheck(channel.apiKeyEnv, !failure && !options.signal?.aborted);
+  return state.isBalanceBlocked(channel.apiKeyEnv) ? `${channel.id} 仍暂停：复检未通过` : `${channel.id} 余额复检通过，已恢复`;
+}
+
+export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
+  const open = runtime.openAttempt ?? openAttempt;
+  const now = runtime.now ?? Date.now;
+  const setTimer = runtime.setTimer ?? setTimeout;
+  const clearTimer = runtime.clearTimer ?? clearTimeout;
+  const probe = createProbe(runtime);
 
   return function route(
     model: Model,
@@ -148,12 +160,16 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
       const stickyId = state.sticky(model.id, sessionId, now());
       const sticky = logical.channels.find((channel) => channel.id === stickyId);
       const ordered = sticky ? [sticky, ...logical.channels.filter((channel) => channel !== sticky)] : logical.channels;
-      let lastFailure: unknown = new Error(`No available channels for '${model.id}'`);
-      let lastTerminal: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
       for (const channel of ordered) {
         if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
-        if (state.isCooling(model.id, channel.id, now())) continue;
-        if (state.needsProbe(model.id, channel.id) && !(await probe(channel, model, options, state))) continue;
+        if (state.isBalanceBlocked(channel.apiKeyEnv) || state.isCooling(model.id, channel.id, now())) continue;
+        if (state.needsProbe(model.id, channel.id)) {
+          const lease = state.beginProbe(model.id, channel.id, now());
+          if (lease === undefined) continue;
+          const failure = await probe(channel, model, options);
+          state.endProbe(model.id, channel.id, lease, options.signal?.aborted ? undefined : !failure, now(), failure, channel.apiKeyEnv);
+          if (failure || state.isBalanceBlocked(channel.apiKeyEnv)) continue;
+        }
         if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
         const revision = state.revision(model.id, channel.id);
         const controller = new AbortController();
@@ -173,12 +189,17 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         let partial: AssistantMessage | undefined;
         const buffered: AssistantMessageEvent[] = [];
         let iterator: AsyncIterator<AssistantMessageEvent> | undefined;
+        let responseHeaders: Record<string, string | null> | undefined;
+        let responseStatus: number | undefined;
         try {
           if (options.signal?.aborted) onAbort();
           if (controller.signal.aborted) throw controller.signal.reason;
           state.touchSticky(model.id, sessionId, channel.id, now());
-          lastTerminal = undefined;
-          iterator = open(channel, model, context, { ...options, signal: controller.signal }, () => clearTimer(headerTimer))[Symbol.asyncIterator]();
+          iterator = open(channel, model, context, { ...options, signal: controller.signal }, (h, s) => {
+            clearTimer(headerTimer);
+            responseHeaders = h;
+            responseStatus = s;
+          })[Symbol.asyncIterator]();
           while (true) {
             const next = await Promise.race([iterator.next(), stopped]);
             if (next.done) throw new Error(`Channel '${channel.id}' ended without a terminal event`);
@@ -191,13 +212,12 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
                 return;
               }
               if (committed) {
-                state.recordFailure(model.id, channel.id, now());
+                state.recordFailure(model.id, channel.id, now(), classifyFailure(event.error, responseHeaders, responseStatus, now()), channel.apiKeyEnv);
                 output.push(event);
                 output.end(event.error);
                 return;
               }
-              lastTerminal = event;
-              throw new Error(event.error.errorMessage ?? `Channel '${channel.id}' failed`);
+              throw event.error;
             }
             if (event.type === "done") {
               if (!committed) throw new Error(`Channel '${channel.id}' returned no content`);
@@ -231,8 +251,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
             output.end(message);
             return;
           }
-          state.recordFailure(model.id, channel.id, now());
-          lastFailure = error;
+          state.recordFailure(model.id, channel.id, now(), classifyFailure(error, responseHeaders, responseStatus, now()), channel.apiKeyEnv);
           if (committed) {
             const message = errorMessage(model, error, false, partial);
             output.push({ type: "error", reason: "error", error: message });
@@ -247,12 +266,8 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         }
       }
       if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
-      if (lastTerminal) {
-        output.push(lastTerminal);
-        output.end(lastTerminal.error);
-        return;
-      }
-      throw lastFailure;
+      const rows = state.snapshot(model.id, logical.channels, now());
+      throw new Error(`无可用渠道：${rows.map(row => `${row.channel} ${describeHealth(row)}`).join("；")}`);
     })().catch((error: unknown) => {
       const aborted = options.signal?.aborted ?? false;
       const message = errorMessage(model, error, aborted);
@@ -265,6 +280,13 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 
 export const routedStream = createRoutedStream();
 
+function describeHealth(row: {state: string; cooldown: number; reason?: Failure["kind"]}): string {
+  if (row.state === "balance") return "余额不足，充值后手动复检";
+  const reason = row.reason === "rate" ? "限流" : row.reason === "quota" ? "额度受限" : "冷却";
+  if (row.cooldown > 0) return `${reason} ${Math.ceil(row.cooldown / 1000)}s 后可重试`;
+  return row.state === "ready" ? "就绪" : row.state === "probing" ? "复检中" : "待复检";
+}
+
 /** Include only this session's sticky route; health remains shared process-wide. */
 export function formatStatus(model: string, channels: ChannelsConfig, sessionId?: string, compact = false, lastChannel?: string): string {
   const config = channels.models[model];
@@ -274,11 +296,12 @@ export function formatStatus(model: string, channels: ChannelsConfig, sessionId?
   const rows = state.snapshot(model, config.channels);
   const preferred = rows.find(row => row.channel === sticky && row.state === "ready") ?? rows.find(row => row.state === "ready");
   const actual = lastChannel ? `最近出流 ${lastChannel}` : "尚未出流";
-  const summary = `Router · ${actual} · ${model} · ${sticky && preferred?.channel === sticky ? "会话绑定" : "健康首选"} ${preferred?.channel ?? "—"} · ${rows.filter(row => row.state === "ready").length}/${rows.length} 就绪`;
+  const alerts = rows.filter(row => row.state === "balance" || row.reason === "rate" || row.reason === "quota").map(row => `${row.channel} ${describeHealth(row)}`);
+  const summary = [`Router`, actual, ...alerts, model, `${sticky && preferred?.channel === sticky ? "会话绑定" : "健康首选"} ${preferred?.channel ?? "—"}`, `${rows.filter(row => row.state === "ready").length}/${rows.length} 就绪`].join(" · ");
   if (compact) return summary;
   const width = Math.max(4, ...rows.map(row => row.channel.length));
   const lines = rows.map((row, index) => {
-    const health = row.state === "ready" ? "就绪" : row.state === "cooldown" ? `冷却 ${Math.ceil(row.cooldown / 1_000)}s` : row.state === "probing" ? "复检中" : "待复检";
+    const health = describeHealth(row);
     const rate = row.tps === undefined ? "无样本" : `${row.tps.toFixed(1)} tok/s`;
     return `${index + 1}  ${row.channel.padEnd(width)}  ${health}  ·  ${rate}`;
   });

@@ -59,3 +59,68 @@ test("shared channel IDs do not share models; stale concurrent successes cannot 
   assert.equal(state.snapshot("a", [{ id: "ch" }], INITIAL_FAULT_COOLDOWN_MS)[0]!.state, "awaiting probe");
   assert.equal(getState(), getState());
 });
+
+test("a balance fault blocks only the shared credential, with no timer or automatic revival", () => {
+  const state = new RouterState();
+  const shared = { id: "primary", apiKeyEnv: "KEY_A" };
+  const independent = { id: "primary", apiKeyEnv: "KEY_B" };
+  state.recordFailure("a", shared.id, 0, { kind: "balance" }, shared.apiKeyEnv);
+  assert.equal(state.beginProbe("a", shared.id, MAX_PROBE_BACKOFF_MS * 100), undefined);
+  assert.equal(state.snapshot("b", [shared], MAX_PROBE_BACKOFF_MS * 100)[0]!.state, "balance");
+  assert.equal(state.snapshot("b", [shared], 0)[0]!.reason, "balance");
+  assert.equal(state.snapshot("b", [independent], 0)[0]!.state, "ready");
+  assert.equal(state.beginBalanceCheck(independent.apiKeyEnv), false);
+  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
+  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), false);
+  state.recordFailure("b", "alias", 2, { kind: "balance" }, shared.apiKeyEnv);
+  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), false);
+  state.endBalanceCheck(shared.apiKeyEnv, true);
+  assert.equal(state.isBalanceBlocked(shared.apiKeyEnv), true);
+  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
+  state.endBalanceCheck(shared.apiKeyEnv, false);
+  assert.equal(state.isBalanceBlocked(shared.apiKeyEnv), true);
+  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
+  state.endBalanceCheck(shared.apiKeyEnv, true);
+  assert.equal(state.snapshot("a", [shared], 3)[0]!.state, "ready");
+  assert.equal(state.snapshot("b", [{ ...shared, id: "alias" }], 3)[0]!.state, "ready");
+});
+
+test("a half-open trial that discovers insufficient balance needs only manual recovery", () => {
+  const state = new RouterState();
+  state.recordFailure("m", "ch", 0);
+  const lease = state.beginProbe("m", "ch", INITIAL_FAULT_COOLDOWN_MS)!;
+  state.endProbe("m", "ch", lease, false, INITIAL_FAULT_COOLDOWN_MS, { kind: "balance" }, "KEY");
+  assert.equal(state.needsProbe("m", "ch"), false);
+  assert.equal(state.beginBalanceCheck("KEY"), true);
+  state.endBalanceCheck("KEY", true);
+  assert.equal(state.snapshot("m", [{ id: "ch", apiKeyEnv: "KEY" }], INITIAL_FAULT_COOLDOWN_MS)[0]!.state, "ready");
+});
+
+test("rate and ambiguous quota honor outstanding Retry-After deadlines, including long and zero delays", () => {
+  const state = new RouterState();
+  const delay = MAX_PROBE_BACKOFF_MS + 1000;
+  state.recordFailure("m", "ch", 10, { kind: "rate", retryAfterMs: delay }, "KEY");
+  state.recordFailure("m", "ch", 20, { kind: "rate", retryAfterMs: 100 }, "KEY");
+  assert.equal(state.snapshot("m", [{ id: "ch" }], 20)[0]!.reason, "rate");
+  assert.equal(state.beginProbe("m", "ch", delay + 9), undefined);
+  const lease = state.beginProbe("m", "ch", delay + 10)!;
+  state.endProbe("m", "ch", lease, false, delay + 10, { kind: "quota", retryAfterMs: 0 }, "KEY");
+  assert.equal(state.isBalanceBlocked("KEY"), false);
+  assert.equal(state.snapshot("m", [{ id: "ch" }], delay + 10)[0]!.reason, "quota");
+  const next = state.beginProbe("m", "ch", delay + 10)!;
+  assert.notEqual(next, undefined);
+  state.endProbe("m", "ch", next, true, delay + 10);
+  assert.equal(state.snapshot("m", [{ id: "ch" }], delay + 10)[0]!.reason, undefined);
+});
+
+test("without Retry-After, repeated quota and rate failures increase backoff before and after probing", () => {
+  const state = new RouterState();
+  state.recordFailure("m", "ch", 0, { kind: "quota" });
+  assert.equal(state.cooldownRemaining("m", "ch", 0), INITIAL_FAULT_COOLDOWN_MS);
+  state.recordFailure("m", "ch", 10, { kind: "rate" });
+  assert.equal(state.cooldownRemaining("m", "ch", 10), 2 * INITIAL_FAULT_COOLDOWN_MS);
+  const now = 10 + 2 * INITIAL_FAULT_COOLDOWN_MS;
+  const lease = state.beginProbe("m", "ch", now)!;
+  state.endProbe("m", "ch", lease, false, now, { kind: "quota" });
+  assert.equal(state.cooldownRemaining("m", "ch", now), 4 * INITIAL_FAULT_COOLDOWN_MS);
+});
