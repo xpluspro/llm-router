@@ -104,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ConnectionResetError:
                     server.disconnected.set()
                 return
+            if reply.action == "delayed-ok":
+                time.sleep(1.5)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -264,7 +266,13 @@ def offline(ui, relay):
     ui.turn("Network restored", "ONLINE-AGAIN")
 
 
-CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, sticky, deadlines, offline)}
+def adaptive(ui, relay):
+    relay.plan.extend([Reply("primary", "stall-headers"), Reply("primary", "delayed-ok", "LONGER-DEADLINE-WORKED")])
+    ui.turn("Wait for my only channel", "LONGER-DEADLINE-WORKED")
+    ui.command("/router status", r"1\s+primary\s+就绪")
+
+
+CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, sticky, deadlines, offline, adaptive)}
 
 
 @contextmanager
@@ -286,6 +294,8 @@ def isolated(case):
             ids.insert(1, "middle")
         channels = [{"id": ch, "protocol": "openai", "baseUrl": f"http://127.0.0.1:{relay.server_port}/v1",
                      "apiKeyEnv": "E2E_" + ("primary" if ch == "alias" else ch).upper(), "upstreamModel": ch} for ch in ids]
+        if case == "adaptive":
+            channels = [dict(channels[0], headerTimeoutMs=1000)]
         model = {"channels": channels, "contextWindow": 200000, "maxTokens": 256}
         (extension / "channels.json").write_text(json.dumps({"models": {case: model}}))
         (agent / "config.yml").write_text(json.dumps({"retry": {"enabled": False, "modelFallback": False}, "autoResume": False,

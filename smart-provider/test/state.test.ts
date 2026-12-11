@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { INITIAL_FAULT_COOLDOWN_MS, MAX_PROBE_BACKOFF_MS, RouterState, SLOW_CHANNEL_COOLDOWN_MS, STICKY_TTL_MS, getState } from "../src/state.js";
+import { INITIAL_FAULT_COOLDOWN_MS, MAX_PROBE_BACKOFF_MS, RouterState, STICKY_TTL_MS, getState } from "../src/state.js";
 
 test("sticky backup routes are isolated by session and model and expire at twenty minutes", () => {
   const state = new RouterState();
@@ -14,7 +14,7 @@ test("sticky backup routes are isolated by session and model and expire at twent
   assert.equal(state.sticky("logical", "session-a", 0), undefined);
 });
 
-test("TPS requires thirty net output tokens and one second; fifteen TPS cools for 120 seconds", () => {
+test("only measured slow streams affect ranking, never availability", () => {
   const state = new RouterState();
   state.recordSuccess("m", "short", 999, 30, 0, 1_000);
   state.recordSuccess("m", "few", 2_000, 29, 0, 1_000);
@@ -22,14 +22,35 @@ test("TPS requires thirty net output tokens and one second; fifteen TPS cools fo
   state.recordSuccess("m", "fast", 1_000, 30, 0, 1_000);
   assert.equal(state.snapshot("m", [{ id: "short" }], 1_000)[0]!.tps, undefined);
   assert.equal(state.snapshot("m", [{ id: "few" }], 1_000)[0]!.tps, undefined);
-  assert.equal(state.cooldownRemaining("m", "slow", 1_000), SLOW_CHANNEL_COOLDOWN_MS);
-  assert.equal(state.cooldownRemaining("m", "fast", 1_000), 0);
+  assert.equal(state.isSlow("m", "short", 1_000), false);
+  assert.equal(state.isSlow("m", "few", 1_000), false);
+  assert.equal(state.isSlow("m", "slow", 1_000), true);
+  assert.equal(state.snapshot("m", [{ id: "slow" }], 1_000)[0]!.state, "ready");
+  assert.equal(state.needsProbe("m", "slow"), false);
+  assert.equal(state.isSlow("m", "slow", 121_000), false);
+  state.recordSuccess("m", "slow", 1_000, 31, state.revision("m", "slow"), 2_000);
+  assert.equal(state.isSlow("m", "slow", 2_000), false);
+  assert.equal(state.isSlow("m", "fast", 1_000), false);
   assert.equal(state.snapshot("m", [{ id: "fast" }], 1_000)[0]!.tps, 30);
+});
+
+test("attributable faults need two recent failures without an intervening success", () => {
+  const state = new RouterState();
+  const fault = { kind: "other" } as const;
+  state.recordFailure("m", "ch", 0, fault);
+  assert.equal(state.needsProbe("m", "ch"), false);
+  state.recordFailure("m", "ch", 60_000, fault); // The first observation has expired.
+  assert.equal(state.needsProbe("m", "ch"), false);
+  state.recordSuccess("m", "ch", 1, 0, state.revision("m", "ch"), 60_001);
+  state.recordFailure("m", "ch", 60_002, fault);
+  assert.equal(state.needsProbe("m", "ch"), false);
+  state.recordFailure("m", "ch", 60_003, fault);
+  assert.equal(state.cooldownRemaining("m", "ch", 60_003), INITIAL_FAULT_COOLDOWN_MS);
 });
 
 test("half-open trials are single-flight, double failed revival backoff, and cap at ten minutes", () => {
   const state = new RouterState();
-  state.recordFailure("m", "ch", 0);
+  state.recordFailure("m", "ch", 0, { kind: "rate" });
   assert.equal(state.beginProbe("m", "ch", INITIAL_FAULT_COOLDOWN_MS - 1), undefined);
   let now = INITIAL_FAULT_COOLDOWN_MS;
   let expected = INITIAL_FAULT_COOLDOWN_MS;
@@ -52,6 +73,8 @@ test("shared channel IDs do not share models; stale concurrent successes cannot 
   const revision = state.revision("a", "ch");
   state.recordFailure("a", "ch", 0);
   state.recordSuccess("a", "ch", 1_000, 60, revision, 0);
+  state.recordFailure("a", "ch", 0);
+  state.recordSuccess("a", "ch", 1_000, 60, revision, 0);
   assert.equal(state.isCooling("a", "ch", 0), true);
   assert.equal(state.isCooling("b", "ch", 0), false);
   const lease = state.beginProbe("a", "ch", INITIAL_FAULT_COOLDOWN_MS)!;
@@ -64,6 +87,7 @@ test("a balance fault blocks only the shared credential, with no timer or automa
   const state = new RouterState();
   const shared = { id: "primary", apiKeyEnv: "KEY_A" };
   const independent = { id: "primary", apiKeyEnv: "KEY_B" };
+  state.recordFailure("a", shared.id, 0, { kind: "other" });
   state.recordFailure("a", shared.id, 0, { kind: "balance" }, shared.apiKeyEnv);
   assert.equal(state.beginProbe("a", shared.id, MAX_PROBE_BACKOFF_MS * 100), undefined);
   assert.equal(state.snapshot("b", [shared], MAX_PROBE_BACKOFF_MS * 100)[0]!.state, "balance");
@@ -81,13 +105,14 @@ test("a balance fault blocks only the shared credential, with no timer or automa
   assert.equal(state.isBalanceBlocked(shared.apiKeyEnv), true);
   assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
   state.endBalanceCheck(shared.apiKeyEnv, true);
+  state.recordFailure("a", shared.id, 3, { kind: "other" }); // Recovery starts with fresh evidence.
   assert.equal(state.snapshot("a", [shared], 3)[0]!.state, "ready");
   assert.equal(state.snapshot("b", [{ ...shared, id: "alias" }], 3)[0]!.state, "ready");
 });
 
 test("a half-open trial that discovers insufficient balance needs only manual recovery", () => {
   const state = new RouterState();
-  state.recordFailure("m", "ch", 0);
+  state.recordFailure("m", "ch", 0, { kind: "rate" });
   const lease = state.beginProbe("m", "ch", INITIAL_FAULT_COOLDOWN_MS)!;
   state.endProbe("m", "ch", lease, false, INITIAL_FAULT_COOLDOWN_MS, { kind: "balance" }, "KEY");
   assert.equal(state.needsProbe("m", "ch"), false);

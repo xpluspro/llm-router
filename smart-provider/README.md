@@ -40,7 +40,9 @@ Standard channels allow 10 seconds for response headers; reasoning channels use 
 
 Network failures, local deadlines, request errors and ambiguous gateway failures can move a turn to a backup without opening a circuit. If all attempts fail, the router reports each channel’s HTTP status or failure stage. After restoring connectivity you can retry immediately. Credential refusals, rate limits, quota and explicit billing faults still affect channel health.
 
-A completed stream producing at least 30 tokens over at least one second is eligible for throughput sampling. At or below 15 tokens/s, the completed response is preserved and the channel cools for 120 seconds. Reported token usage and observed stream timing describe the upstream interface. A relay may account for hidden reasoning or buffer output.
+When every eligible channel times out before delivering output, the router tries another round with longer startup deadlines, up to 120 seconds per attempt. This is not a two-minute limit on the whole turn: attempts run sequentially. Cancel to stop waiting. Mixed failures do not trigger this retry, and the router never replays a response after it has started delivering output.
+
+A successful but slow stream is a preference signal, not an outage. A faster alternative can be preferred, but the only available channel remains usable on the next turn. Reported token usage and observed stream timing describe the upstream interface; a relay may account for hidden reasoning or buffer output.
 
 Recovery uses traffic as its trigger. Before returning to an expired channel, the extension requests a short response with a random nonce and the model's normal short-prompt first-output deadline. The output limit is five tokens, or 25 for reasoning models. A local connection failure during a probe does not extend the cooldown. A healthy long-context session binding takes precedence over recovery of a higher-priority channel.
 

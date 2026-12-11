@@ -173,120 +173,147 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
       if (!logical?.channels.length) throw new Error(`No channels configured for '${model.id}'`);
       const stickyId = state.sticky(model.id, sessionId, now());
       const sticky = logical.channels.find((channel) => channel.id === stickyId);
-      const ordered = sticky ? [sticky, ...logical.channels.filter((channel) => channel !== sticky)] : logical.channels;
+      const preferred = sticky ? [sticky, ...logical.channels.filter(channel => channel !== sticky)] : logical.channels;
+      const startedAt = now();
+      const ordered = [...preferred].sort((a, b) => Number(state.isSlow(model.id, a.id, startedAt)) - Number(state.isSlow(model.id, b.id, startedAt)));
       let attempts: Map<string, string> | undefined;
-      for (const channel of ordered) {
-        if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
-        if (state.isBalanceBlocked(channel.apiKeyEnv) || state.isCooling(model.id, channel.id, now())) continue;
-        if (state.needsProbe(model.id, channel.id)) {
-          const lease = state.beginProbe(model.id, channel.id, now());
-          if (lease === undefined) continue;
-          const failure = await probe(channel, model, options);
-          if (failure) (attempts ??= new Map()).set(channel.id, failure.label);
-          state.endProbe(model.id, channel.id, lease, options.signal?.aborted || (failure && !failure.health) ? undefined : !failure, now(), failure?.health, channel.apiKeyEnv);
-          if (failure || state.isBalanceBlocked(channel.apiKeyEnv)) continue;
-        }
-        if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
-        const revision = state.revision(model.id, channel.id);
-        const controller = new AbortController();
-        const { promise: stopped, reject } = Promise.withResolvers<never>();
-        void stopped.catch(() => undefined);
-        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
-        const onAbort = () => controller.abort(options.signal?.reason ?? new Error("Request aborted"));
-        options.signal?.addEventListener("abort", onAbort, { once: true });
-        const reasoning = channel.isReasoning ?? logical.reasoning ?? false;
-        const contentBudget = firstContentTimeoutMs(inputTokens, reasoning);
-        const headerTimer = setTimer(() => controller.abort(new Error("等待响应头超时")), channel.headerTimeoutMs ?? (reasoning ? contentBudget : HEADER_TIMEOUT_MS));
-        const contentTimer = setTimer(() => controller.abort(new Error("等待首个输出超时")), contentBudget);
-        const clearDeadlines = () => {
-          clearTimer(headerTimer);
-          clearTimer(contentTimer);
-        };
-        let committed = false;
-        let firstContentAt = 0;
-        let partial: AssistantMessage | undefined;
-        const buffered: AssistantMessageEvent[] = [];
-        let iterator: AsyncIterator<AssistantMessageEvent> | undefined;
-        let responseHeaders: Record<string, string | null> | undefined;
-        let responseStatus: number | undefined;
-        const noteFailure = (error: unknown) => {
-          const fault: AttemptFault = controller.signal.aborted ? { label: controller.signal.reason.message } : attemptFault(error, responseHeaders, responseStatus, now());
-          (attempts ??= new Map()).set(channel.id, fault.label);
-          if (fault.health) state.recordFailure(model.id, channel.id, now(), fault.health, channel.apiKeyEnv);
-        };
-        try {
-          if (options.signal?.aborted) onAbort();
-          if (controller.signal.aborted) throw controller.signal.reason;
-          state.touchSticky(model.id, sessionId, channel.id, now());
-          iterator = open(channel, model, context, { ...options, signal: controller.signal }, (h, s) => {
+      const recordedFailures = new Set<string>();
+      const exhausted = new Set<string>();
+      let timeoutMultiplier = 1;
+      while (true) {
+        let eligible = 0;
+        let timedOut = 0;
+        for (const channel of ordered) {
+          if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
+          if (exhausted.has(channel.id) || state.isBalanceBlocked(channel.apiKeyEnv) || state.isCooling(model.id, channel.id, now())) continue;
+          if (state.needsProbe(model.id, channel.id)) {
+            const lease = state.beginProbe(model.id, channel.id, now());
+            if (lease === undefined) continue;
+            const failure = await probe(channel, model, options);
+            if (failure) (attempts ??= new Map()).set(channel.id, failure.label);
+            state.endProbe(model.id, channel.id, lease, options.signal?.aborted || (failure && !failure.health) ? undefined : !failure, now(), failure?.health, channel.apiKeyEnv);
+            if (failure || state.isBalanceBlocked(channel.apiKeyEnv)) continue;
+          }
+          if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
+          const revision = state.revision(model.id, channel.id);
+          const controller = new AbortController();
+          const { promise: stopped, reject } = Promise.withResolvers<never>();
+          void stopped.catch(() => undefined);
+          controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+          const onAbort = () => controller.abort(options.signal?.reason ?? new Error("Request aborted"));
+          options.signal?.addEventListener("abort", onAbort, { once: true });
+          const reasoning = channel.isReasoning ?? logical.reasoning ?? false;
+          const contentBudget = Math.min(120_000, firstContentTimeoutMs(inputTokens, reasoning) * timeoutMultiplier);
+          const headerBudget = Math.min(120_000, (channel.headerTimeoutMs ?? (reasoning ? firstContentTimeoutMs(inputTokens, reasoning) : HEADER_TIMEOUT_MS)) * timeoutMultiplier);
+          eligible++;
+          let expiredBudget: number | undefined;
+          const expire = (budget: number, reason: string) => {
+            if (controller.signal.aborted) return;
+            expiredBudget = budget;
+            controller.abort(new Error(reason));
+          };
+          const headerTimer = setTimer(() => expire(headerBudget, "等待响应头超时"), headerBudget);
+          const contentTimer = setTimer(() => expire(contentBudget, "等待首个输出超时"), contentBudget);
+          const clearDeadlines = () => {
             clearTimer(headerTimer);
-            responseHeaders = h;
-            responseStatus = s;
-          })[Symbol.asyncIterator]();
-          while (true) {
-            const next = await Promise.race([iterator.next(), stopped]);
-            if (next.done) throw new Error(`Channel '${channel.id}' ended without a terminal event`);
-            const event = next.value;
-            if (event.type === "error") {
-              if (options.signal?.aborted) {
-                const message = errorMessage(model, options.signal?.reason ?? event.error.errorMessage ?? "Request aborted", true, event.error);
-                output.push({ type: "error", reason: "aborted", error: message });
-                output.end(message);
-                return;
-              }
-              if (committed) {
-                noteFailure(event.error);
-                output.push(event);
-                output.end(event.error);
-                return;
-              }
-              throw event.error;
+            clearTimer(contentTimer);
+          };
+          let committed = false;
+          let firstContentAt = 0;
+          let partial: AssistantMessage | undefined;
+          const buffered: AssistantMessageEvent[] = [];
+          let iterator: AsyncIterator<AssistantMessageEvent> | undefined;
+          let responseHeaders: Record<string, string | null> | undefined;
+          let responseStatus: number | undefined;
+          const noteFailure = (error: unknown) => {
+            const fault: AttemptFault = controller.signal.aborted ? { label: controller.signal.reason.message } : attemptFault(error, responseHeaders, responseStatus, now());
+            (attempts ??= new Map()).set(channel.id, fault.label);
+            if (fault.health && !recordedFailures.has(channel.id)) {
+              recordedFailures.add(channel.id);
+              state.recordFailure(model.id, channel.id, now(), fault.health, channel.apiKeyEnv);
             }
-            if (event.type === "done") {
-              if (!committed) throw new Error(`Channel '${channel.id}' returned no content`);
-              clearDeadlines();
-              if (!event.message.usage.tokensMissing) {
-                state.recordSuccess(model.id, channel.id, now() - firstContentAt, event.message.usage.output, revision, now());
+          };
+          try {
+            if (options.signal?.aborted) onAbort();
+            if (controller.signal.aborted) throw controller.signal.reason;
+            state.touchSticky(model.id, sessionId, channel.id, now());
+            iterator = open(channel, model, context, { ...options, signal: controller.signal }, (h, s) => {
+              clearTimer(headerTimer);
+              responseHeaders = h;
+              responseStatus = s;
+            })[Symbol.asyncIterator]();
+            while (true) {
+              const next = await Promise.race([iterator.next(), stopped]);
+              if (next.done) throw new Error(`Channel '${channel.id}' ended without a terminal event`);
+              const event = next.value;
+              if (event.type === "error") {
+                if (options.signal?.aborted) {
+                  const message = errorMessage(model, options.signal?.reason ?? event.error.errorMessage ?? "Request aborted", true, event.error);
+                  output.push({ type: "error", reason: "aborted", error: message });
+                  output.end(message);
+                  return;
+                }
+                if (committed) {
+                  noteFailure(event.error);
+                  output.push(event);
+                  output.end(event.error);
+                  return;
+                }
+                throw event.error;
               }
-              if (inputTokens > 8_000 && channel !== logical.channels[0] && !state.needsProbe(model.id, channel.id)) {
-                state.rememberBackup(model.id, sessionId, channel.id, now());
+              if (event.type === "done") {
+                if (!committed) throw new Error(`Channel '${channel.id}' returned no content`);
+                clearDeadlines();
+                state.recordSuccess(model.id, channel.id, now() - firstContentAt, event.message.usage.tokensMissing ? 0 : event.message.usage.output, revision, now());
+                if (inputTokens > 8_000 && channel !== logical.channels[0] && !state.isSlow(model.id, channel.id, now()) && !state.needsProbe(model.id, channel.id)) {
+                  state.rememberBackup(model.id, sessionId, channel.id, now());
+                }
+                output.push(event);
+                output.end(event.message);
+                return;
               }
-              output.push(event);
-              output.end(event.message);
+              partial = event.partial;
+              if (!committed && meaningful(event)) {
+                committed = true;
+                firstContentAt = now();
+                clearDeadlines();
+                onCommit?.(channel.id);
+                for (const pending of buffered) output.push(pending);
+                buffered.length = 0;
+              }
+              if (committed) output.push(event);
+              else buffered.push(event);
+            }
+          } catch (error) {
+            if (options.signal?.aborted) {
+              const message = errorMessage(model, options.signal.reason ?? error, true, partial);
+              output.push({ type: "error", reason: "aborted", error: message });
+              output.end(message);
               return;
             }
-            partial = event.partial;
-            if (!committed && meaningful(event)) {
-              committed = true;
-              firstContentAt = now();
-              clearDeadlines();
-              onCommit?.(channel.id);
-              for (const pending of buffered) output.push(pending);
-              buffered.length = 0;
+            noteFailure(error);
+            if (!committed && expiredBudget !== undefined) {
+              timedOut++;
+              if (expiredBudget >= 120_000) exhausted.add(channel.id);
             }
-            if (committed) output.push(event);
-            else buffered.push(event);
+            if (committed) {
+              const message = errorMessage(model, error, false, partial);
+              output.push({ type: "error", reason: "error", error: message });
+              output.end(message);
+              return;
+            }
+          } finally {
+            clearDeadlines();
+            options.signal?.removeEventListener("abort", onAbort);
+            controller.abort();
+            if (iterator?.return) void Promise.resolve(iterator.return()).catch(() => undefined);
           }
-        } catch (error) {
-          if (options.signal?.aborted) {
-            const message = errorMessage(model, options.signal.reason ?? error, true, partial);
-            output.push({ type: "error", reason: "aborted", error: message });
-            output.end(message);
-            return;
-          }
-          noteFailure(error);
-          if (committed) {
-            const message = errorMessage(model, error, false, partial);
-            output.push({ type: "error", reason: "error", error: message });
-            output.end(message);
-            return;
-          }
-        } finally {
-          clearDeadlines();
-          options.signal?.removeEventListener("abort", onAbort);
-          controller.abort();
-          if (iterator?.return) void Promise.resolve(iterator.return()).catch(() => undefined);
         }
+        if (eligible > 0 && timedOut === eligible) {
+          timeoutMultiplier *= 2;
+          continue;
+        }
+        break;
       }
       if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
       const rows = state.snapshot(model.id, logical.channels, now());

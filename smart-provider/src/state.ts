@@ -3,7 +3,8 @@ import type { Failure } from "./failure.js";
 export const STICKY_TTL_MS = 20 * 60_000;
 export const INITIAL_FAULT_COOLDOWN_MS = 60_000;
 export const MAX_PROBE_BACKOFF_MS = 600_000;
-export const SLOW_CHANNEL_COOLDOWN_MS = 120_000;
+const SLOW_PREFERENCE_MS = 120_000;
+const TRANSIENT_EVIDENCE_WINDOW_MS = 60_000;
 
 interface Health {
   revision: number;
@@ -13,6 +14,8 @@ interface Health {
   probeInFlight: boolean;
   reason?: Failure["kind"];
   lastTps?: number;
+  slowUntil?: number;
+  lastTransientAt?: number;
   successCount: number;
 }
 
@@ -21,6 +24,7 @@ function closeCircuit(health: Health): void {
   health.cooldownUntil = 0;
   health.cooldownMs = 0;
   health.reason = undefined;
+  health.lastTransientAt = undefined;
 }
 
 interface StickyRoute {
@@ -54,6 +58,12 @@ export class RouterState {
 
   cooldownRemaining(model: string, channelId: string, now = Date.now()): number {
     return Math.max(0, this.health(model, channelId).cooldownUntil - now);
+  }
+
+  /** Preference only: a slow route is still eligible, even when it is the only route. */
+  isSlow(model: string, channelId: string, now = Date.now()): boolean {
+    const until = this.health(model, channelId).slowUntil;
+    return until !== undefined && until > now;
   }
 
   needsProbe(model: string, channelId: string): boolean {
@@ -126,18 +136,12 @@ export class RouterState {
   recordSuccess(model: string, channelId: string, durationMs: number, outputTokens: number, revision: number, now = Date.now()): void {
     const health = this.health(model, channelId);
     health.successCount++;
-    // An older concurrent success must not undo a newer circuit opening.
+    // A response from before the latest failure cannot clear its evidence.
     if (health.revision !== revision) return;
+    health.lastTransientAt = undefined;
     if (durationMs < 1_000 || outputTokens < 30) return;
     health.lastTps = outputTokens * 1_000 / durationMs;
-    if (health.lastTps <= 15) {
-      this.invalidateSticky(model, channelId);
-      health.revision++;
-      health.open = true;
-      health.reason = undefined;
-      health.cooldownMs = SLOW_CHANNEL_COOLDOWN_MS;
-      health.cooldownUntil = now + health.cooldownMs;
-    }
+    health.slowUntil = health.lastTps <= 15 ? now + SLOW_PREFERENCE_MS : undefined;
   }
 
   recordFailure(model: string, channelId: string, now = Date.now(), failure?: Failure, apiKeyEnv?: string): void {
@@ -154,6 +158,16 @@ export class RouterState {
       closeCircuit(health);
       return;
     }
+    // One attributable fault can fail over the current turn. Only a second recent
+    // fault on this route, without an intervening success, cools future turns.
+    if (!health.open && (!failure || failure.kind === "other")) {
+      const previous = health.lastTransientAt;
+      if (previous === undefined || now - previous >= TRANSIENT_EVIDENCE_WINDOW_MS) {
+        health.lastTransientAt = now;
+        return;
+      }
+    }
+    health.lastTransientAt = undefined;
     const limited = failure?.kind === "rate" || failure?.kind === "quota";
     const fallback = probe || limited
       ? Math.min(MAX_PROBE_BACKOFF_MS, Math.max(INITIAL_FAULT_COOLDOWN_MS, health.cooldownMs * 2))

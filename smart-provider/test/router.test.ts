@@ -179,6 +179,53 @@ for (const kind of ["text_delta", "thinking_delta", "toolcall_start"] as const) 
   });
 }
 
+test("a single channel retries after an all-timeout round with a longer deadline", async () => {
+  const wait = Promise.withResolvers<void>();
+  const only = [primary];
+  const h = harness(async function* (attempt) {
+    if (h.calls.length < 3) await wait.promise;
+    yield* successful(attempt);
+  });
+  const result = collect(h.route(model, context, {}, config(only)));
+  await flush();
+  await h.clock.advance(9_999);
+  assert.equal(h.calls.length, 1);
+  await h.clock.advance(1);
+  assert.equal(h.calls.length, 2);
+  await h.clock.advance(19_999);
+  assert.equal(h.calls.length, 2);
+  await h.clock.advance(1);
+  assert.equal((await result).at(-1)?.type, "done");
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[0]!.options.signal!.aborted, true);
+  assert.equal(h.calls[1]!.options.signal!.aborted, true);
+  assert.equal(h.clock.timers.size, 0);
+  wait.resolve();
+  await flush();
+});
+
+for (const mixed of [false, true]) {
+  test(mixed ? "mixed failures do not extend startup deadlines" : "Neon stops after one 120s attempt without opening its circuit", async () => {
+    const wait = Promise.withResolvers<void>();
+    const h = harness(async function* (attempt) {
+      if (attempt.channel.id === backup.id) throw new Error("not a timeout");
+      await wait.promise;
+      yield* successful(attempt);
+    });
+    const neon = { ...primary, headerTimeoutMs: 45_000, isReasoning: true };
+    const stream = h.route(model, context, {}, config(mixed ? [neon, backup] : [neon]));
+    for (const ms of mixed ? [45_000] : [45_000, 90_000, 120_000]) {
+      const attempts = h.calls.length;
+      await h.clock.advance(ms - 1);
+      assert.equal(h.calls.length, attempts);
+      await h.clock.advance(1);
+    }
+    assert.equal((await stream.result()).stopReason, "error");
+    assert.deepEqual(h.calls.map(c => c.channel.id), mixed ? ["primary", "backup"] : ["primary", "primary", "primary"]);
+    assert.equal(h.state.needsProbe(model.id, primary.id), false);
+    wait.resolve();
+  });
+}
 test("the independent header watchdog aborts an unresponsive attempt at ten seconds", async () => {
   const wait = Promise.withResolvers<void>();
   const h = harness(async function* (attempt) {
@@ -338,7 +385,8 @@ test("net TPS excludes prefill, counts normalized reasoning once, and cannot reb
   releaseOutput.resolve();
   assert.equal((await result).at(-1)?.type, "done");
   assert.equal(h.state.snapshot("logical", [backup], h.clock.time)[0]!.tps, 15);
-  assert.equal(h.state.cooldownRemaining("logical", "backup", h.clock.time), 120_000);
+  assert.equal(h.state.cooldownRemaining("logical", "backup", h.clock.time), 0);
+  assert.equal(h.state.isSlow("logical", "backup", h.clock.time), true);
   assert.equal(h.state.sticky("logical", "s", h.clock.time), undefined);
   assert.equal(h.calls.length, 2);
 });
@@ -354,7 +402,7 @@ test("recovery probes are demand-only, single-flight, tiny, and stop at the firs
     }
     yield* successful(attempt);
   });
-  h.state.recordFailure("logical", "primary", -60_000);
+  h.state.recordFailure("logical", "primary", -60_000, { kind: "rate" });
   assert.equal(h.calls.length, 0);
   const first = collect(h.route(model, context, {}, config(), "one"));
   await flush();
@@ -378,7 +426,7 @@ test("reasoning probe uses the normal first-output budget and its local timeout 
     if (attempt.options.maxTokens === 25) { await wait.promise; return; }
     yield* successful(attempt);
   });
-  h.state.recordFailure("logical", "primary", -60_000);
+  h.state.recordFailure("logical", "primary", -60_000, { kind: "rate" });
   const result = collect(h.route(model, context, {}, config([reasoning, backup]), "s"));
   await flush();
   assert.equal(h.calls[0]!.options.maxTokens, 25);
@@ -401,7 +449,7 @@ test("sticky inactivity TTL refreshes on use but status-like reads do not extend
   state.rememberBackup("logical", "s", "backup", 0);
   state.touchSticky("logical", "s", "backup", STICKY_TTL_MS - 1);
   assert.equal(state.sticky("logical", "s", STICKY_TTL_MS), "backup");
-  state.recordFailure("logical", "backup", STICKY_TTL_MS);
+  state.recordFailure("logical", "backup", STICKY_TTL_MS, { kind: "rate" });
   assert.equal(state.sticky("logical", "s", STICKY_TTL_MS), undefined);
 });
 
