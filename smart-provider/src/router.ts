@@ -137,6 +137,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
     options: SimpleStreamOptions,
     channels: ChannelsConfig,
     sessionId?: string,
+    onCommit?: (channel: string) => void,
   ): AssistantMessageEventStream {
     const output = createAssistantMessageEventStream();
     const state = runtime.state ?? getState();
@@ -216,6 +217,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
               committed = true;
               firstContentAt = now();
               clearDeadlines();
+              onCommit?.(channel.id);
               for (const pending of buffered) output.push(pending);
               buffered.length = 0;
             }
@@ -264,14 +266,15 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 export const routedStream = createRoutedStream();
 
 /** Include only this session's sticky route; health remains shared process-wide. */
-export function formatStatus(model: string, channels: ChannelsConfig, sessionId?: string, compact = false): string {
+export function formatStatus(model: string, channels: ChannelsConfig, sessionId?: string, compact = false, lastChannel?: string): string {
   const config = channels.models[model];
   if (!config) return `Smart Provider: unknown model '${model}'.`;
   const state = getState();
   const sticky = state.sticky(model, sessionId);
   const rows = state.snapshot(model, config.channels);
   const preferred = rows.find(row => row.channel === sticky && row.state === "ready") ?? rows.find(row => row.state === "ready");
-  const summary = `Router · ${model} · ${sticky && preferred?.channel === sticky ? "会话绑定" : "健康首选"} ${preferred?.channel ?? "—"} · ${rows.filter(row => row.state === "ready").length}/${rows.length} 就绪`;
+  const actual = lastChannel ? `最近出流 ${lastChannel}` : "尚未出流";
+  const summary = `Router · ${actual} · ${model} · ${sticky && preferred?.channel === sticky ? "会话绑定" : "健康首选"} ${preferred?.channel ?? "—"} · ${rows.filter(row => row.state === "ready").length}/${rows.length} 就绪`;
   if (compact) return summary;
   const width = Math.max(4, ...rows.map(row => row.channel.length));
   const lines = rows.map((row, index) => {

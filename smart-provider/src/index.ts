@@ -152,20 +152,29 @@ export default function smartProviderExtension(pi: ExtensionAPI): void {
   // The provider's stream override owns transport and credentials; this URL only
   // gives the host a valid provider endpoint while it registers the static models.
   let sessionId = "";
+  let current: ExtensionContext | undefined;
+  const recent = new Map<string, string>();
+  const routeKey = (session: string, model: string) => `${session}\u0000${model}`;
   pi.registerProvider(PROVIDER, {
     api: "openai-completions",
     apiKey: firstChannel.apiKeyEnv,
     baseUrl: firstChannel.baseUrl,
     models,
-    stream: (model, context, options) =>
-      routedStream(model, context, options, channels, options.sessionId ?? sessionId),
+    stream: (model, context, options) => {
+      const owner = sessionId;
+      return routedStream(model, context, options, channels, options.sessionId ?? owner, channel => {
+        recent.set(routeKey(owner, model.id), channel);
+        if (current && sessionId === owner && current.model?.provider === PROVIDER && current.model.id === model.id) refreshStatus(current);
+      });
+    },
   });
 
   const state = getState();
   const refreshStatus = (ctx: ExtensionContext) => {
+    current = ctx;
     sessionId = ctx.sessionManager.getSessionId();
     const activeModel = ctx.model?.provider === PROVIDER ? ctx.model.id : undefined;
-    ctx.ui.setStatus("router", activeModel ? formatStatus(activeModel, channels, sessionId, true) : undefined);
+    ctx.ui.setStatus("router", activeModel ? formatStatus(activeModel, channels, sessionId, true, recent.get(routeKey(sessionId, activeModel))) : undefined);
   };
   pi.on("session_start", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_switch", (_event, ctx) => refreshStatus(ctx));
@@ -174,13 +183,14 @@ export default function smartProviderExtension(pi: ExtensionAPI): void {
   pi.on("session_clear", (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId();
     state.clearSession(sessionId);
+    for (const key of recent.keys()) if (key.startsWith(`${sessionId}\u0000`)) recent.delete(key);
     refreshStatus(ctx);
   });
 
   const showStatus = async (_args: string, ctx: ExtensionContext): Promise<void> => {
     sessionId = ctx.sessionManager.getSessionId();
     const activeModel = ctx.model?.provider === PROVIDER ? ctx.model.id : undefined;
-    const status = activeModel ? formatStatus(activeModel, channels, sessionId) : "Router is inactive for the current model.";
+    const status = activeModel ? formatStatus(activeModel, channels, sessionId, false, recent.get(routeKey(sessionId, activeModel))) : "Router is inactive for the current model.";
     ctx.ui.notify(status, "info");
     refreshStatus(ctx);
   };
