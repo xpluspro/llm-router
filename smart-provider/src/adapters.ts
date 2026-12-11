@@ -23,6 +23,10 @@ export interface ChannelConfig {
   isReasoning?: boolean;
   /** OpenAI-compatible API variant. Use "openai-responses" for Responses. */
   api?: string;
+  /** Optional safe upstream headers, such as a required User-Agent. */
+  headers?: Record<string, string>;
+  /** Override the default response-header deadline for this channel. */
+  headerTimeoutMs?: number;
 }
 export type HeadersReceived = (headers: Record<string, string | null>, status?: number) => void;
 
@@ -176,7 +180,9 @@ export function openAttempt(
     },
     // The router owns channel failover; don't add OpenAI Chat HTTP retries on top.
     maxHttpAttempts: 1,
-    headers: withoutCredentials(options.headers),
+    headers: channel.headers
+      ? { ...withoutCredentials(options.headers), ...withoutCredentials(channel.headers) }
+      : withoutCredentials(options.headers),
     onResponse: async (
       response: ProviderResponseMetadata,
       responseModel: Model<Api> | undefined,

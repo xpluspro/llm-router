@@ -176,6 +176,45 @@ test("the independent header watchdog aborts an unresponsive attempt at ten seco
   await flush();
 });
 
+test("a channel can wait forty-five seconds for headers before failing over", async () => {
+  const wait = Promise.withResolvers<void>();
+  const channels = [{ ...primary, isReasoning: true, headerTimeoutMs: 45_000 }, backup];
+  const h = harness(async function* (attempt) {
+    if (attempt.channel.id === "backup") { yield* successful(attempt); return; }
+    await wait.promise;
+    yield* successful(attempt);
+  });
+  const result = collect(h.route(model, context, {}, config(channels), "s"));
+  await flush();
+  await h.clock.advance(44_999);
+  assert.deepEqual(h.calls.map(call => call.channel.id), ["primary"]);
+  assert.equal(h.calls[0]!.options.signal!.aborted, false);
+  await h.clock.advance(1);
+  assert.equal((await result).at(-1)?.type, "done");
+  assert.deepEqual(h.calls.map(call => call.channel.id), ["primary", "backup"]);
+  assert.equal(h.calls[0]!.options.signal!.aborted, true);
+  assert.equal(h.clock.timers.size, 0);
+  wait.resolve();
+  await flush();
+});
+
+test("a longer header deadline does not extend the first-content deadline", async () => {
+  const wait = Promise.withResolvers<void>();
+  const h = harness(async function* (attempt) {
+    if (attempt.channel.id === "backup") { yield* successful(attempt); return; }
+    attempt.headers();
+    await wait.promise;
+  });
+  const result = collect(h.route(model, context, {}, config([{ ...primary, headerTimeoutMs: 45_000 }, backup]), "s"));
+  await flush();
+  await h.clock.advance(20_000);
+  assert.equal((await result).at(-1)?.type, "done");
+  assert.deepEqual(h.calls.map(call => call.channel.id), ["primary", "backup"]);
+  assert.equal(h.clock.timers.size, 0);
+  wait.resolve();
+  await flush();
+});
+
 test("empty text/thinking starts do not commit; headers clear only the header watchdog", async () => {
   const wait = Promise.withResolvers<void>();
   const h = harness(async function* (attempt) {

@@ -42,7 +42,7 @@ function positiveInteger(value: unknown): value is number {
 function validateChannel(value: unknown, model: string, index: number): ChannelConfig {
   const label = `models.${model}.channels[${index}]`;
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
-  const { id, protocol, baseUrl, apiKeyEnv, upstreamModel, isReasoning, api } = value;
+  const { id, protocol, baseUrl, apiKeyEnv, upstreamModel, isReasoning, api, headers, headerTimeoutMs } = value;
   if (typeof id !== "string" || id.trim() === "") throw new Error(`${label}.id must be a non-empty string`);
   if (protocol !== "openai" && protocol !== "anthropic" && protocol !== "google") {
     throw new Error(`${label}.protocol must be openai, anthropic, or google`);
@@ -69,6 +69,12 @@ function validateChannel(value: unknown, model: string, index: number): ChannelC
   if (api !== undefined && (typeof api !== "string" || !SUPPORTED_APIS[protocol].includes(api))) {
     throw new Error(`${label}.api is unsupported for protocol ${protocol}`);
   }
+  if (headers !== undefined && (!isRecord(headers) || Object.values(headers).some(header => typeof header !== "string"))) {
+    throw new Error(`${label}.headers must be an object of string values`);
+  }
+  if (headerTimeoutMs !== undefined && !positiveInteger(headerTimeoutMs)) {
+    throw new Error(`${label}.headerTimeoutMs must be a positive integer`);
+  }
   return {
     id,
     protocol,
@@ -77,6 +83,8 @@ function validateChannel(value: unknown, model: string, index: number): ChannelC
     upstreamModel,
     ...(isReasoning === undefined ? {} : { isReasoning }),
     ...(api === undefined ? {} : { api }),
+    ...(headers === undefined ? {} : { headers: { ...headers } as Record<string, string> }),
+    ...(headerTimeoutMs === undefined ? {} : { headerTimeoutMs }),
   };
 }
 

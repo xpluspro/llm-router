@@ -178,7 +178,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
         const onAbort = () => controller.abort(options.signal?.reason ?? new Error("Request aborted"));
         options.signal?.addEventListener("abort", onAbort, { once: true });
-        const headerTimer = setTimer(() => controller.abort(new Error(`Header timeout on '${channel.id}'`)), HEADER_TIMEOUT_MS);
+        const headerTimer = setTimer(() => controller.abort(new Error(`Header timeout on '${channel.id}'`)), channel.headerTimeoutMs ?? HEADER_TIMEOUT_MS);
         const contentTimer = setTimer(() => controller.abort(new Error(`First-content timeout on '${channel.id}'`)), firstContentTimeoutMs(inputTokens, channel.isReasoning ?? logical.reasoning ?? false));
         const clearDeadlines = () => {
           clearTimer(headerTimer);

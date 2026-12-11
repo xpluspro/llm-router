@@ -63,7 +63,10 @@ test("OpenAI Responses uses the channel key and reports response headers", async
   const address = server.address() as AddressInfo;
   try {
     const stream = openAttempt(
-      channel({ api: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}/v1` }),
+      channel({
+        api: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}/v1`,
+        headers: { "User-Agent": "codex_cli_rs/0.77.0", authorization: "wrong-channel-secret", "x-api-key": "wrong-channel-secret" },
+      }),
       model,
       context,
       {
@@ -86,6 +89,7 @@ test("OpenAI Responses uses the channel key and reports response headers", async
     assert.equal(requestAuthorization === `Bearer ${process.env.SMART_PROVIDER_TEST_KEY}`, true);
     assert.equal(requestHeaders["x-api-key"] === undefined, true);
     assert.equal(requestHeaders["x-request-id"], "safe-header");
+    assert.equal(requestHeaders["user-agent"], "codex_cli_rs/0.77.0");
     assert.equal(requestBody.includes("caller-secret"), false);
     assert.match(requestBody, /"max_output_tokens":23/);
     assert.equal(receivedHeaders?.["x-response-ready"], "yes");

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Static multi-channel provider extension for omp",
-  "files": ["index.ts", "src", "channels.json"],
+  "files": ["index.ts", "src", "channels.json", "channels.agent-setup.json"],
   "omp": {
     "extensions": ["./index.ts"]
   },

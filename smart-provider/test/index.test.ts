@@ -39,6 +39,24 @@ test("validates channel configuration while preserving failover order", () => {
   assert.equal(parsed.models.fast.channels[0]?.baseUrl, "https://api.example.com/v1");
 });
 
+test("validates optional channel headers and header deadlines", () => {
+  const custom = structuredClone(valid);
+  custom.models.fast.channels[0]!.headers = { "User-Agent": "router-test" };
+  custom.models.fast.channels[0]!.headerTimeoutMs = 45_000;
+  const parsed = parseChannelsConfig(custom);
+  assert.deepEqual(parsed.models.fast.channels[0]?.headers, { "User-Agent": "router-test" });
+  assert.equal(parsed.models.fast.channels[0]?.headerTimeoutMs, 45_000);
+
+  for (const timeout of [0, -1, 1.5, NaN, Infinity, "45000", null]) {
+    const invalid = structuredClone(valid);
+    invalid.models.fast.channels[0]!.headerTimeoutMs = timeout;
+    assert.throws(() => parseChannelsConfig(invalid), /headerTimeoutMs must be a positive integer/);
+  }
+  const badHeaders = structuredClone(valid);
+  badHeaders.models.fast.channels[0]!.headers = { "User-Agent": 1 };
+  assert.throws(() => parseChannelsConfig(badHeaders), /headers must be an object of string values/);
+});
+
 test("rejects empty channel chains and duplicate channel identities", () => {
   assert.throws(() => parseChannelsConfig({ models: { fast: { ...valid.models.fast, channels: [] } } }), /non-empty ordered array/);
   const duplicate = structuredClone(valid);
