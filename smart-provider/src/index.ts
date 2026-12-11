@@ -165,10 +165,11 @@ export default function smartProviderExtension(pi: ExtensionAPI): void {
   const refreshStatus = (ctx: ExtensionContext) => {
     sessionId = ctx.sessionManager.getSessionId();
     const activeModel = ctx.model?.provider === PROVIDER ? ctx.model.id : undefined;
-    ctx.ui.setStatus("router", activeModel ? formatStatus(activeModel, channels, sessionId) : undefined);
+    ctx.ui.setStatus("router", activeModel ? formatStatus(activeModel, channels, sessionId, true) : undefined);
   };
   pi.on("session_start", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_switch", (_event, ctx) => refreshStatus(ctx));
+  pi.on("turn_end", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_branch", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_clear", (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId();
@@ -181,7 +182,7 @@ export default function smartProviderExtension(pi: ExtensionAPI): void {
     const activeModel = ctx.model?.provider === PROVIDER ? ctx.model.id : undefined;
     const status = activeModel ? formatStatus(activeModel, channels, sessionId) : "Router is inactive for the current model.";
     ctx.ui.notify(status, "info");
-    ctx.ui.setStatus("router", activeModel ? status : undefined);
+    refreshStatus(ctx);
   };
   pi.registerCommand("router", {
     description: "Show router channel status",

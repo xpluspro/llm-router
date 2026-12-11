@@ -264,14 +264,20 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 export const routedStream = createRoutedStream();
 
 /** Include only this session's sticky route; health remains shared process-wide. */
-export function formatStatus(model: string, channels: ChannelsConfig, sessionId?: string): string {
+export function formatStatus(model: string, channels: ChannelsConfig, sessionId?: string, compact = false): string {
   const config = channels.models[model];
   if (!config) return `Smart Provider: unknown model '${model}'.`;
   const state = getState();
   const sticky = state.sticky(model, sessionId);
-  return state.snapshot(model, config.channels).map((row) => {
-    const cooldown = row.cooldown > 0 ? ` ${Math.ceil(row.cooldown / 1_000)}s` : "";
-    const tps = row.tps === undefined ? "TPS unknown" : `${row.tps.toFixed(1)} tok/s`;
-    return `${row.channel}: ${row.state}${cooldown}, ${tps}${row.channel === sticky ? ", session sticky" : ""}`;
-  }).join("\n");
+  const rows = state.snapshot(model, config.channels);
+  const preferred = rows.find(row => row.channel === sticky && row.state === "ready") ?? rows.find(row => row.state === "ready");
+  const summary = `Router · ${model} · ${sticky && preferred?.channel === sticky ? "会话绑定" : "健康首选"} ${preferred?.channel ?? "—"} · ${rows.filter(row => row.state === "ready").length}/${rows.length} 就绪`;
+  if (compact) return summary;
+  const width = Math.max(4, ...rows.map(row => row.channel.length));
+  const lines = rows.map((row, index) => {
+    const health = row.state === "ready" ? "就绪" : row.state === "cooldown" ? `冷却 ${Math.ceil(row.cooldown / 1_000)}s` : row.state === "probing" ? "复检中" : "待复检";
+    const rate = row.tps === undefined ? "无样本" : `${row.tps.toFixed(1)} tok/s`;
+    return `${index + 1}  ${row.channel.padEnd(width)}  ${health}  ·  ${rate}`;
+  });
+  return [summary, ...lines].join("\n");
 }
