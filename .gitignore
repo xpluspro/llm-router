@@ -1,6 +1,3 @@
-/router
-/llm-router
-/*-response.json
-/config.yaml
 /.env
-/plugin/node_modules/
+/smart-provider/node_modules/
+/smart-provider/channels.local.json

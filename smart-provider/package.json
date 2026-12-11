@@ -1,0 +1,26 @@
+{
+  "name": "llm-router-smart-provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Static multi-channel provider extension for omp",
+  "files": ["index.ts", "src", "channels.json"],
+  "omp": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/",
+    "test:omp": "BUN_BE_BUN=1 omp run test"
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-ai": "19.4.11",
+    "@oh-my-pi/pi-coding-agent": "19.4.11"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-ai": "19.4.11",
+    "@oh-my-pi/pi-coding-agent": "19.4.11",
+    "@types/node": "^22.13.10",
+    "typescript": "^5.7.2"
+  }
+}

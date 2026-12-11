@@ -1,0 +1,27 @@
+{
+  "models": {
+    "fast": {
+      "channels": [
+        {
+          "id": "openai-primary",
+          "protocol": "openai",
+          "baseUrl": "https://api.openai.com/v1",
+          "apiKeyEnv": "OPENAI_API_KEY",
+          "upstreamModel": "gpt-4o-mini",
+          "isReasoning": false
+        },
+        {
+          "id": "anthropic-backup",
+          "protocol": "anthropic",
+          "baseUrl": "https://api.anthropic.com",
+          "apiKeyEnv": "ANTHROPIC_API_KEY",
+          "upstreamModel": "claude-3-5-haiku-latest",
+          "isReasoning": false
+        }
+      ],
+      "contextWindow": 200000,
+      "maxTokens": 8192,
+      "reasoning": false
+    }
+  }
+}

@@ -1,9 +1,0 @@
-round,arm,start_utc,wall_s,gateway_requests,upstream_attempts,read_tool_calls,http_200,http_502,last_assistant_stop_reason,final_marker,estimated_cny
-1,Fixed A,2026-12-10T13:41:44.557Z,104.42,16,16,15,16,0,stop,True,1.034752
-1,Fixed B,2026-12-10T13:43:29.030Z,53.61,10,10,9,10,0,stop,True,2.644237
-1,Fixed C,2026-12-10T13:44:22.667Z,55.51,12,12,11,12,0,stop,True,0.097578
-1,Adaptive,2026-12-10T13:45:18.182Z,55.66,16,16,15,16,0,stop,True,1.168140
-2,Fixed A,2026-12-10T14:02:35.489Z,110.94,13,13,12,13,0,stop,True,0.981032
-2,Fixed B,2026-12-10T14:01:53.151Z,42.26,12,12,11,12,0,stop,True,3.511469
-2,Fixed C,2026-12-10T13:57:52.850Z,240.29,15,15,13,13,2,toolUse,False,0.062662
-2,Adaptive,2026-12-10T13:56:44.232Z,68.62,13,13,12,13,0,stop,True,1.111746
