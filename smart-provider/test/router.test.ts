@@ -71,7 +71,7 @@ class Clock {
   }
 }
 
-function harness(plan: Plan, offline = () => false, waiting?: (ms?: number) => void) {
+function harness(plan: Plan) {
   const state = new RouterState();
   const clock = new Clock();
   const calls: Attempt[] = [];
@@ -80,7 +80,7 @@ function harness(plan: Plan, offline = () => false, waiting?: (ms?: number) => v
     calls.push(attempt);
     return plan(attempt);
   };
-  const route = createRoutedStream({ state, offline, waiting, openAttempt: open, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const route = createRoutedStream({ state, openAttempt: open, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   const commits: string[] = [];
   const request = (channels = [primary, backup], options: SimpleStreamOptions = {}) =>
     route(model, context, options, config(channels), "session", id => commits.push(id));
@@ -90,47 +90,6 @@ function harness(plan: Plan, offline = () => false, waiting?: (ms?: number) => v
 }
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
-
-test("offline beyond 15 minutes sends nothing until recovery or Esc", async () => {
-  for (const cancel of [false, true]) {
-    let down = true;
-    const status: (number | undefined)[] = [];
-    const h = harness(successful, () => down, ms => status.push(ms));
-    const controller = new AbortController();
-    const result = h.request([primary, backup], { signal: controller.signal }).result();
-    h.clock.advance(1_800_000);
-    await tick();
-    assert.deepEqual(status, [0, 1_800_000]);
-    assert.deepEqual(h.attempted(), []);
-    if (cancel) controller.abort();
-    else { down = false; h.clock.advance(5000); }
-    assert.equal((await result).stopReason, cancel ? "aborted" : "stop");
-    assert.deepEqual(h.attempted(), cancel ? [] : ["primary"]);
-    assert.equal(status.at(-1), undefined);
-    assert.equal(h.clock.timers.size, 0);
-    assert.equal(h.cooldown(), 0);
-  }
-});
-
-test("interface disappears mid-request: pause before backup and restore primary", async () => {
-  let down = false;
-  let first = true;
-  const h = harness(async function* (attempt) {
-    if (first) {
-      first = false;
-      down = true;
-      throw { preResponseTransportFailure: true, code: "ENETUNREACH" };
-    }
-    yield* successful(attempt);
-  }, () => down);
-  const result = h.request().result();
-  await tick();
-  assert.deepEqual(h.attempted(), ["primary"]);
-  down = false;
-  h.clock.advance(5000);
-  assert.equal((await result).model, "primary");
-  assert.deepEqual(h.attempted(), ["primary", "primary"]);
-});
 
 test("outage rotates cheap channels after resets, skipping cooldowns and paid tiers", async () => {
   let failures = 4;
@@ -144,7 +103,7 @@ test("outage rotates cheap channels after resets, skipping cooldowns and paid ti
   assert.deepEqual(h.attempted(), ["primary", "backup", "paid"]);
   h.clock.advance(1);
   await tick();
-  h.clock.advance(4000);
+  h.clock.advance(5000);
   assert.equal((await result).model, "backup");
   assert.deepEqual(h.attempted(), ["primary", "backup", "paid", "primary", "backup"]);
   assert.deepEqual(h.commits, ["backup"]);
@@ -160,8 +119,9 @@ test("persistent network failures stop on cancellation or recovery deadline", as
     const result = h.request([primary], { signal: controller.signal }).result();
     await tick();
     if (cancel) controller.abort();
-    for (let n = 0; n < 25 && h.clock.timers.size; n++) {
-      h.clock.advance(60_000);
+    for (const seconds of cancel ? [] : [2, 5, 10, 30, ...Array(9).fill(60)]) {
+      assert.equal(h.clock.timers.values().next().value?.at, h.clock.time + seconds * 1000);
+      h.clock.advance(seconds * 1000);
       await tick();
     }
     assert.equal(h.clock.timers.size, 0);
@@ -171,7 +131,7 @@ test("persistent network failures stop on cancellation or recovery deadline", as
       assert.deepEqual(h.attempted(), ["primary"]);
     } else {
       assert.match(response.errorMessage!, /ECONNREFUSED/);
-      assert.ok(h.calls.length > 2 && h.clock.time <= 900_000);
+      assert.ok(h.calls.length === 14 && h.clock.time === 587_000);
     }
   }
 });

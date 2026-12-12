@@ -386,10 +386,9 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   const state = getState();
   let current: ExtensionContext | undefined;
   const routedStream = createRoutedStream({
-    waiting(elapsed) {
-      const seconds = Math.floor((elapsed ?? 0) / 1000);
-      const time = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
-      current?.ui.setStatus("router-offline", elapsed === undefined ? undefined : `网络离线 · 等待恢复 ${time} · Esc 取消`);
+    waiting(attempt, delay) {
+      current?.ui.setStatus("router-retry", delay === undefined ? undefined :
+        `网络异常 · 第 ${attempt} 次重试 · ${delay / 1000}s 后重连 · Esc 取消`);
     },
   });
 

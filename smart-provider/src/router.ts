@@ -1,4 +1,3 @@
-import { networkInterfaces } from "node:os";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -48,20 +47,10 @@ function meaningful(event: AssistantMessageEvent): boolean {
   }
 }
 
-// Local evidence only: DNS and relay failures alone must never trigger an unlimited wait.
-function offline() {
-  try {
-    return !Object.entries(networkInterfaces()).some(([name, addresses]) =>
-      !/^(?:awdl|llw|utun|veth|docker|virbr|br-)/.test(name) && addresses?.some(a =>
-        !a.internal && (a.family === "IPv4" ? !a.address.startsWith("169.254.") : !/^fe[89ab]/i.test(a.address))));
-  } catch {
-    return false; // Unknown interface state: retain normal bounded failover.
-  }
-}
+const RETRY_DELAYS = [2000, 5000, 10000, 30000];
 
 export interface RouterRuntime {
-  offline: () => boolean;
-  waiting: (elapsedMs?: number) => void;
+  waiting: (attempt?: number, delay?: number) => void;
   openAttempt: typeof openAttempt;
   state: RouterState;
   now: () => number;
@@ -112,7 +101,6 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
   const setTimer = runtime.setTimer ?? setTimeout;
   const clearTimer = runtime.clearTimer ?? clearTimeout;
 
-  const disconnected = runtime.offline ?? offline;
   function wait(ms: number, signal?: AbortSignal) {
     const { promise, resolve } = Promise.withResolvers<void>();
     const finish = () => {
@@ -149,40 +137,25 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 
       // One recovery POST per backoff, never a second sweep of paid tiers.
       const reconnect = new Set<ChannelConfig>();
-      const remoteOnly = ordered.every(c => !["localhost", "127.0.0.1", "[::1]"].includes(new URL(c.baseUrl).hostname));
-      let delay = 2_000;
+      let retries = 0;
       let deadline = 0;
       for (let index = 0; ; index++) {
-        if (remoteOnly && disconnected()) {
-          const since = now();
-          try {
-            do {
-              options.signal?.throwIfAborted();
-              runtime.waiting?.(now() - since);
-              await wait(5_000, options.signal);
-              options.signal?.throwIfAborted();
-            } while (disconnected());
-          } finally {
-            runtime.waiting?.();
-          }
-          if (deadline) deadline += now() - since;
-          index = 0;
-          reconnect.clear();
-        }
         let channel = ordered[index];
         if (!channel) {
           if (!reconnect.size || options.signal?.aborted) break;
-          if (!deadline) deadline = now() + 15 * 60_000;
-          if (now() + delay > deadline) break;
+          if (!deadline) deadline = now() + 10 * 60_000;
+          const delay = RETRY_DELAYS[retries] ?? 60_000;
+          if (now() + delay >= deadline) break;
           channel = reconnect.values().next().value!;
           reconnect.delete(channel);
-          await wait(delay, options.signal);
-          delay = Math.min(delay * 2, 60_000);
-          if (remoteOnly && disconnected()) {
-            reconnect.add(channel);
-            continue;
+          retries++;
+          try {
+            runtime.waiting?.(retries, delay);
+            await wait(delay, options.signal);
+          } finally {
+            runtime.waiting?.();
           }
-          if (now() > deadline) break;
+          if (now() >= deadline) break;
         }
         if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
         if (state.isBalanceBlocked(channel.apiKeyEnv) || state.isCooling(model.id, channel.id, now())) continue;
@@ -200,7 +173,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           if (controller.signal.aborted) return;
           timedOut = true;
           controller.abort(new Error("等待首个输出超时"));
-        }, FIRST_CONTENT_TIMEOUT_MS);
+        }, deadline ? Math.min(FIRST_CONTENT_TIMEOUT_MS, deadline - now()) : FIRST_CONTENT_TIMEOUT_MS);
 
         let committed: SessionUsage | undefined;
         let finalUsage: AssistantMessage["usage"] | undefined;
@@ -217,7 +190,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
               channel.tier !== "expensive" && isPreResponseTransportFailure(error) &&
               (failedToConnect(error) || transportCode(error))) reconnect.add(channel);
           (attempts ??= new Map()).set(channel.id, fault.label);
-          if (fault.cool && !(remoteOnly && fault.failure.kind === "other" && disconnected())) state.recordFailure(model.id, channel.id, now(), fault.failure, channel.apiKeyEnv);
+          if (fault.cool) state.recordFailure(model.id, channel.id, now(), fault.failure, channel.apiKeyEnv);
         };
 
         try {

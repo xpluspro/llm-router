@@ -65,9 +65,7 @@ Provide keys through the environment available to omp (or its private `.env`), n
 
 ## Routing a turn
 
-For remote-only pools, no usable local network interface pauses generation without a deadline. The footer shows elapsed time; every five seconds the router rechecks local interfaces without sending a model request. Esc cancels. On recovery the preferred eligible channel goes first. An assigned address does not guarantee Internet access; ambiguous outages keep bounded retries.
-
-Each eligible channel gets 120 seconds to produce meaningful output. After exhausting the chain, recognized network failures before HTTP headers (including ECONNRESET) retry one affected non-expensive channel at a time, rotating after 2, 4, 8, 16, 32 and then 60 seconds for up to 15 minutes. A reset does not prove non-delivery; retries may incur duplicate upstream charges. Cancellation stops the wait. Never replay committed output.
+Each eligible channel gets 120 seconds to produce meaningful output. After exhausting the chain, recognized network failures before HTTP headers (including ECONNRESET) retry one affected non-expensive channel at a time, rotating after 2, 5, 10, 30 and then 60 seconds for up to 10 minutes. A reset does not prove non-delivery; retries may incur duplicate upstream charges. Cancellation stops the wait. Never replay committed output.
 
 - **Empty streams (`no data`) and non-user disconnects (`client gone`):** If a stream ends without meaningful output, times out before first output, returns an upstream error, or drops while `options.signal?.aborted` is `false`, the channel enters a 60-second cooldown. If nothing was committed yet, the router silently advances to the next channel in the same turn; if output already started, the error is surfaced and the channel still cools down for subsequent turns.
 - **User cancellation (Esc):** When `options.signal?.aborted` is `true`, the router aborts the upstream request and exits immediately without cooling down the channel or trying backups.
