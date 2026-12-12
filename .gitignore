@@ -1,3 +1,4 @@
 /.env
 /smart-provider/node_modules/
 /smart-provider/channels.local.json
+/smart-provider/.router-discovery-cache.json

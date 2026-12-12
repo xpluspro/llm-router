@@ -8,17 +8,49 @@ Copy this directory to `~/.omp/agent/extensions/smart-provider/`. Install the pa
 
 Select `router/<logical-model>` in the model picker, or set `modelRoles.default` in `~/.omp/agent/config.yml`. Apply the same pattern to the `plan`, `slow` and `smol` roles you want routed. When the extension owns retries, disable host retries and fallback chains for the deployment so a committed response cannot be replayed by a second layer.
 
+## Automatic model discovery and aggregation
+
+Instead of duplicating every model under `models`, `channels.json` can declare an ordered `providers` array (optionally alongside `discovery` defaults and explicit `models` overrides):
+
+```json
+{
+  "discovery": {
+    "contextWindow": 272000,
+    "maxTokens": 8192,
+    "maxContextWindow": 272000
+  },
+  "providers": [
+    {
+      "id": "primary",
+      "protocol": "openai",
+      "api": "openai-responses",
+      "baseUrl": "https://relay-a.example.com/v1",
+      "apiKeyEnv": "RELAY_A_API_KEY",
+      "exclude": ["^gemini-"]
+    },
+    {
+      "id": "backup",
+      "protocol": "openai",
+      "api": "openai-responses",
+      "baseUrl": "https://relay-b.example.com/v1",
+      "apiKeyEnv": "RELAY_B_API_KEY",
+      "aliases": { "gpt-6.2-astra-preview": "gpt-6.2-astra" }
+    }
+  ]
+}
+```
+
+On startup (and when you run `/router refresh`), the extension fetches `/models` from each configured provider concurrently, filters by optional `include` / `exclude` regexes, normalizes names through `aliases`, and aggregates matching models into ordered failover chains following `providers` order. Discovered catalogs are cached on disk (`.router-discovery-cache.json` beside `channels.json`, 30-minute TTL by default) so an unreachable upstream falls back to the last known catalog. Explicit `models` entries remain supported and override discovered models of the same name.
+
 ## Opt-in agent-setup profile
 
-The shipped `channels.json` remains a generic public example. For the agent-setup relay groups, select the separate profile explicitly after installing the extension:
+The shipped `channels.json` remains a generic public example. For the agent-setup relay groups, select the separate auto-discovery profile explicitly after installing the extension:
 
 ```bash
 ROUTER_CHANNELS="$HOME/.omp/agent/extensions/smart-provider/channels.agent-setup.json" omp
 ```
 
-With a custom `PI_CODING_AGENT_DIR`, use that directory's `extensions/smart-provider/channels.agent-setup.json` instead. Alternatively, copy the profile over your installed `channels.json` before starting omp. The agent-setup launcher generates its own `channels.json` from discovered model catalogs; the static opt-in profile is for running this extension independently and does not discover model availability.
-
-Select `router/gpt-6.1-sol`, `router/gpt-6.2-astra` or `router/gemini-4-neon`. Both GPT models use Responses in this order; Gemini uses OpenAI-compatible Chat Completions:
+With a custom `PI_CODING_AGENT_DIR`, use that directory's `extensions/smart-provider/channels.agent-setup.json` instead. Alternatively, copy the profile over your installed `channels.json` before starting omp.
 
 | Model family | Channel | Endpoint | Key environment variable |
 |---|---|---|---|
@@ -28,9 +60,7 @@ Select `router/gpt-6.1-sol`, `router/gpt-6.2-astra` or `router/gemini-4-neon`. B
 | GPT 4 | micu | `https://www.micuapi.ai/v1` | `MICU_GPT_API_KEY` |
 | Gemini 1 | 4zapi | `https://4zapi.com/v1` | `FOURZAPI_API_KEY` |
 
-Provide keys through the environment available to omp (or its private `.env`), never in this profile. Remove channels you do not have access to or whose group does not offer the selected model. Separate key variables keep a balance pause in one group from pausing other groups at the same endpoint. MICU channels send the required `User-Agent: codex_cli_rs/0.77.0` through the per-channel `headers` setting; credential headers are filtered so authentication still comes only from `apiKeyEnv`.
-
-The static profile uses a 272,000-token context budget and an 8,192-token output limit; adjust these downward if your channel's advertised limits are smaller. The 4zapi channel sets `headerTimeoutMs` to `45000`. GPT channels leave the default header deadline unchanged. All three model entries enable reasoning and therefore retain the separate 45-second base first-content deadline.
+Provide keys through the environment available to omp (or its private `.env`), never in this profile. Providers whose key variable is unset are skipped during discovery. Separate key variables keep a balance pause in one group from pausing other groups at the same endpoint. MICU channels send the required `User-Agent: codex_cli_rs/0.77.0` through the per-channel `headers` setting; credential headers are filtered so authentication still comes only from `apiKeyEnv`.
 
 ## Routing a turn
 
@@ -46,7 +76,7 @@ A successful but slow stream is a preference signal, not an outage. A faster alt
 
 Recovery uses traffic as its trigger. Before returning to an expired channel, the extension requests a short response with a random nonce and the model's normal short-prompt first-output deadline. The output limit is five tokens, or 25 for reasoning models. A local connection failure during a probe does not extend the cooldown. A healthy long-context session binding takes precedence over recovery of a higher-priority channel.
 
-Use `/router-status` to inspect cooldown, recent throughput and the current session's channel binding. In-memory state lasts for the omp process. Independent terminal processes have separate state.
+Use `/router-status` (or `/router status`) to inspect cooldown, recent throughput and the current session's channel binding. Run `/router refresh` to force re-discovery from all configured providers and update registered models without restarting omp. In-memory state lasts for the omp process. Independent terminal processes have separate state.
 
 An explicit insufficient-balance response pauses every channel using the same `apiKeyEnv` in this omp process. A separate key at the same relay remains eligible. After topping up the named channel, run `/router recover <channel>` for one short check. Ordinary rate limits and ambiguous quota errors recover automatically on demand after `Retry-After` or a backoff. The footer identifies the channel that delivered output separately from any channel requiring attention. `/router-status` lists all channels. Once output has started the current request is never replayed.
 
@@ -55,10 +85,10 @@ An explicit insufficient-balance response pauses every channel using the same `a
 From `smart-provider/`, run:
 
 ```bash
-bun test test/index.test.ts test/router.test.ts test/adapters.test.ts
+bun test test/index.test.ts test/discovery.test.ts test/router.test.ts test/adapters.test.ts
 ```
 
-If Bun is not installed separately, use the Bun runtime embedded in the omp binary: `BUN_BE_BUN=1 omp test test/index.test.ts test/router.test.ts test/adapters.test.ts`.
+If Bun is not installed separately, use the Bun runtime embedded in the omp binary: `BUN_BE_BUN=1 omp test test/index.test.ts test/discovery.test.ts test/router.test.ts test/adapters.test.ts`.
 
 These checks use virtual timers and loopback HTTP servers. They cover independent deadlines, immediate reconnection after shared failures, failover, and channel-specific safe headers with credential isolation.
 

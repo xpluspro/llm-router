@@ -88,3 +88,37 @@ test("requires finite positive integer model capacities", () => {
   assert.throws(() => parseChannelsConfig({ models: { fast: { ...valid.models.fast, maxTokens: 0 } } }), /maxTokens must be a positive integer/);
   assert.throws(() => parseChannelsConfig({ models: { fast: { ...valid.models.fast, contextWindow: 1.5 } } }), /contextWindow must be a positive integer/);
 });
+
+test("validates provider-based auto-discovery configuration", () => {
+  const parsed = parseChannelsConfig({
+    discovery: { contextWindow: 272_000, maxTokens: 8_192, maxContextWindow: 272_000, timeoutMs: 5_000, cacheTtlMs: 0 },
+    providers: [
+      {
+        id: "micu-cheap",
+        protocol: "openai",
+        api: "openai-responses",
+        baseUrl: "https://www.micuapi.ai/v1/",
+        apiKeyEnv: "MICU_GPT_CHEAP_API_KEY",
+        exclude: ["^gemini-"],
+        aliases: { "gpt-6.2-astra-preview": "gpt-6.2-astra" },
+      },
+    ],
+  });
+  assert.equal(parsed.providers?.length, 1);
+  assert.equal(parsed.providers?.[0]?.baseUrl, "https://www.micuapi.ai/v1");
+  assert.equal(parsed.discovery?.maxContextWindow, 272_000);
+  assert.equal(parsed.discovery?.cacheTtlMs, 0);
+
+  assert.throws(() => parseChannelsConfig({ providers: [] }), /non-empty ordered array/);
+  assert.throws(() => parseChannelsConfig({
+    providers: [
+      { id: "dup", protocol: "openai", baseUrl: "https://a.example/v1", apiKeyEnv: "KEY_A" },
+      { id: "dup", protocol: "openai", baseUrl: "https://b.example/v1", apiKeyEnv: "KEY_B" },
+    ],
+  }), /duplicate provider id/);
+  assert.throws(() => parseChannelsConfig({
+    providers: [
+      { id: "bad-regex", protocol: "openai", baseUrl: "https://a.example/v1", apiKeyEnv: "KEY_A", include: ["[unclosed"] },
+    ],
+  }), /invalid regex/);
+});

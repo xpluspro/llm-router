@@ -1,111 +1,66 @@
 {
-  "models": {
-    "gpt-6.1-sol": {
-      "channels": [
-        {
-          "id": "micu-cheap",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.micuapi.ai/v1",
-          "apiKeyEnv": "MICU_GPT_CHEAP_API_KEY",
-          "upstreamModel": "gpt-6.1-sol",
-          "headers": { "User-Agent": "codex_cli_rs/0.77.0" },
-          "isReasoning": true
-        },
-        {
-          "id": "cctq",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.cctq.ai/v1",
-          "apiKeyEnv": "CCTQ_GPT_API_KEY",
-          "upstreamModel": "gpt-6.1-sol",
-          "isReasoning": true
-        },
-        {
-          "id": "cctq-exp",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.cctq.ai/v1",
-          "apiKeyEnv": "CCTQ_GPT_EXP_API_KEY",
-          "upstreamModel": "gpt-6.1-sol",
-          "isReasoning": true
-        },
-        {
-          "id": "micu",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.micuapi.ai/v1",
-          "apiKeyEnv": "MICU_GPT_API_KEY",
-          "upstreamModel": "gpt-6.1-sol",
-          "headers": { "User-Agent": "codex_cli_rs/0.77.0" },
-          "isReasoning": true
-        }
-      ],
-      "contextWindow": 272000,
-      "maxTokens": 8192,
-      "reasoning": true
+  "discovery": {
+    "contextWindow": 272000,
+    "maxTokens": 8192,
+    "maxContextWindow": 272000
+  },
+  "providers": [
+    {
+      "id": "micu-cheap",
+      "protocol": "openai",
+      "api": "openai-responses",
+      "baseUrl": "https://www.micuapi.ai/v1",
+      "apiKeyEnv": "MICU_GPT_CHEAP_API_KEY",
+      "headers": {
+        "User-Agent": "codex_cli_rs/0.77.0"
+      },
+      "exclude": [
+        "^gemini-"
+      ]
     },
-    "gpt-6.2-astra": {
-      "channels": [
-        {
-          "id": "micu-cheap",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.micuapi.ai/v1",
-          "apiKeyEnv": "MICU_GPT_CHEAP_API_KEY",
-          "upstreamModel": "gpt-6.2-astra",
-          "headers": { "User-Agent": "codex_cli_rs/0.77.0" },
-          "isReasoning": true
-        },
-        {
-          "id": "cctq",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.cctq.ai/v1",
-          "apiKeyEnv": "CCTQ_GPT_API_KEY",
-          "upstreamModel": "gpt-6.2-astra",
-          "isReasoning": true
-        },
-        {
-          "id": "cctq-exp",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.cctq.ai/v1",
-          "apiKeyEnv": "CCTQ_GPT_EXP_API_KEY",
-          "upstreamModel": "gpt-6.2-astra",
-          "isReasoning": true
-        },
-        {
-          "id": "micu",
-          "protocol": "openai",
-          "api": "openai-responses",
-          "baseUrl": "https://www.micuapi.ai/v1",
-          "apiKeyEnv": "MICU_GPT_API_KEY",
-          "upstreamModel": "gpt-6.2-astra",
-          "headers": { "User-Agent": "codex_cli_rs/0.77.0" },
-          "isReasoning": true
-        }
-      ],
-      "contextWindow": 272000,
-      "maxTokens": 8192,
-      "reasoning": true
+    {
+      "id": "cctq",
+      "protocol": "openai",
+      "api": "openai-responses",
+      "baseUrl": "https://www.cctq.ai/v1",
+      "apiKeyEnv": "CCTQ_GPT_API_KEY",
+      "exclude": [
+        "^gemini-"
+      ]
     },
-    "gemini-4-neon": {
-      "channels": [
-        {
-          "id": "4zapi",
-          "protocol": "openai",
-          "api": "openai-completions",
-          "baseUrl": "https://4zapi.com/v1",
-          "apiKeyEnv": "FOURZAPI_API_KEY",
-          "upstreamModel": "gemini-4-neon",
-          "isReasoning": true,
-          "headerTimeoutMs": 45000
-        }
-      ],
-      "contextWindow": 272000,
-      "maxTokens": 8192,
-      "reasoning": true
+    {
+      "id": "cctq-exp",
+      "protocol": "openai",
+      "api": "openai-responses",
+      "baseUrl": "https://www.cctq.ai/v1",
+      "apiKeyEnv": "CCTQ_GPT_EXP_API_KEY",
+      "exclude": [
+        "^gemini-"
+      ]
+    },
+    {
+      "id": "micu",
+      "protocol": "openai",
+      "api": "openai-responses",
+      "baseUrl": "https://www.micuapi.ai/v1",
+      "apiKeyEnv": "MICU_GPT_API_KEY",
+      "headers": {
+        "User-Agent": "codex_cli_rs/0.77.0"
+      },
+      "exclude": [
+        "^gemini-"
+      ]
+    },
+    {
+      "id": "4zapi",
+      "protocol": "openai",
+      "api": "openai-completions",
+      "baseUrl": "https://4zapi.com/v1",
+      "apiKeyEnv": "FOURZAPI_API_KEY",
+      "headerTimeoutMs": 45000,
+      "include": [
+        "^gemini-"
+      ]
     }
-  }
+  ]
 }
