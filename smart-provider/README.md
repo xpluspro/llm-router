@@ -85,7 +85,7 @@ Both `providers[]` and `models.<model>.channels[]` accept these optional setting
 
 Balances are **remaining credit**, not the cost of the turn. On first output and at turn end when due, omp queries `GET <origin>/api/usage/token` in the background using the channel's Bearer token and configured `User-Agent` (default `omp-smart-provider/0.1`). The result is shared for 60 seconds per origin and key variable. The smaller of token and valid user quota is shown at 500,000 units per USD; unlimited tokens show `不限额`. A failed or timed-out lookup (5 seconds) leaves the last known balance marked `过期`, or shows `余额未知` if unknown. This lookup never pauses or cools a channel.
 
-Open `/router` to choose a channel, view usage or adjust process-wide expensive fallback, throughput and balance warnings. Tab switches channels, settings and usage. Type to filter, Enter toggles or recovers, arrows change priority or settings. Esc exits. The 272K preference applies at the next agent-setup launch unless OMP_CONTEXT_CAP is set.
+Open `/router` to choose a channel, view usage or adjust process-wide expensive fallback, throughput and balance warnings. Tab switches channels, settings and usage. Usage is read-only: request shares include retries and subagents across models; +? marks missing token counts. Up/down pages through overflow. In Channels, type to filter, Enter toggles or recovers, and left/right changes priority. Esc exits. The 272K preference applies at the next agent-setup launch unless OMP_CONTEXT_CAP is set.
 
 ## Focused local checks
 

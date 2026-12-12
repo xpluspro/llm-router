@@ -183,7 +183,7 @@ class TUI:
             self.see(expected)
         self.until(lambda screen: re.search(pattern, screen), pattern)
         self.tmux("send-keys", "-t", self.name, "Escape")
-        self.until(lambda screen: "· 下次 " not in screen and "会话用量 · Esc" not in screen, "panel closed")
+        self.until(lambda screen: "· 下次 " not in screen and "会话用量" not in screen, "panel closed")
 
     def turn(self, prompt, marker):
         self.send(prompt)
@@ -201,13 +201,14 @@ class TUI:
 def balance(ui, relay):
     relay.plan.extend([Reply("primary", "balance"), Reply("backup", "ok", "B1-FALLBACK"),
                        Reply("backup", "ok", "B2-STILL-BACKUP")])
+    ui.panel(r"1\s+primary\s+就绪", [("BTab", "本会话暂无路由请求"), ("Enter Right Space Down Tab", "下次 primary")])
     ui.panel(r"已停用", [("Enter", "已停用")])
     ui.panel(r"1\s+primary\s+就绪", [("Enter", "下次 primary")])
     ui.panel(r"2\s+primary", [("Right", "下次 alias")])
     ui.panel(r"1\s+primary", [("Down Left", "下次 primary")])
     ui.turn("First request", "B1-FALLBACK")
     ui.until(lambda s: any("backup $7.84 1次/" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
-    ui.panel(r"(?s)本会话实际使用.*?backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足", [("Tab", "低速降级"), ("Tab", "本会话实际使用")])
+    ui.panel(r"(?s)请求占比.*?backup / balance\s+请求 1\s+已出流 1", [("Tab", "低速降级"), ("Tab", "请求占比")])
     ui.turn("Try again", "B2-STILL-BACKUP")
     ui.panel(r"1\s+primary\s+就绪", [("Enter", "下次 primary")])
     relay.plan.append(Reply("primary", "ok", "B3-RECOVERED"))

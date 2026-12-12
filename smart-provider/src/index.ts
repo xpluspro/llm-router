@@ -518,7 +518,9 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
       let capped = override !== undefined ? override !== "0" : !existsSync(capFile) || readFileSync(capFile, "utf8").trim() !== "0";
       const tabs = ["渠道", "设置", "会话用量"];
       let tab = model ? 0 : 1;
-      const cursors = [0, 0, 0];
+      const cursors = [0, 0];
+      let page = 0;
+      let pages = 1;
       let query = "";
       let notice = "";
       let confirm = "";
@@ -548,8 +550,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
         { name: "恢复渠道", value: () => "执行", hint: "恢复当前模型的顺序和启用状态", change: reset },
         { name: "重新发现", value: () => "执行", hint: "刷新模型目录并重置临时渠道调整", warn: () => true, change: reload },
       ];
-      const usage = () => formatStatus(model, channels).split("\n");
-      const count = () => tab === 0 ? visible().length : tab === 1 ? settings.length : usage().length;
+
       try {
         await ctx.ui.custom<void>((ui, theme, _keys, done) => {
           let closed = false;
@@ -559,7 +560,6 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
           void balances();
           const unsubscribePanel = state.subscribe(refresh);
           const key = (data: string) => {
-            const cursor = cursors[tab]!;
             // Esc may arrive as a legacy byte, Kitty CSI-u or xterm modifyOtherKeys.
             if (data === "\x1b" || data === "\x03" || /^\x1b\[(?:27(?:;1(?::[12])?)?u|27;1;27~)$/.test(data)) {
               closed = true;
@@ -570,8 +570,15 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
             notice = "";
             if (data !== "\r") confirm = "";
             if (data === "\t" || data === "\x1b[Z") { tab = (tab + (data === "\t" ? 1 : 2)) % tabs.length; return; }
+            if (tab === 2) {
+              if (data === "\x1b[A") page = Math.max(0, page - 1);
+              if (data === "\x1b[B") page = Math.min(pages - 1, page + 1);
+              return;
+            }
+            const cursor = cursors[tab]!;
             if (data === "\x1b[A" || data === "\x1b[B") {
-              cursors[tab] = Math.max(0, Math.min(count() - 1, cursor + (data.endsWith("A") ? -1 : 1)));
+              const count = tab === 0 ? visible().length : settings.length;
+              cursors[tab] = Math.max(0, Math.min(count - 1, cursor + (data.endsWith("A") ? -1 : 1)));
               return;
             }
             if (tab === 1) {
@@ -629,6 +636,43 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
               const span = Math.max(1, Math.min(112, width - 4));
               const rule = dim("─".repeat(span));
               const title = tabs.map((name,j) => j === tab ? theme.bold(accent(name)) : muted(name)).join("    ");
+              if (tab === 2) {
+                const stats = [...state.sessionUsage()];
+                const lines = [`  ${theme.bold("Router")}   ${title}   ${muted("只读")}`, `  ${rule}`];
+                let requests = 0, commits = 0, tokens = 0, missing = 0, active = 0;
+                for (const row of stats) {
+                  requests += row.requests;
+                  commits += row.commits;
+                  tokens += row.tokens;
+                  missing += row.missing;
+                  active += row.inFlight;
+                }
+                if (!requests) {
+                  lines.push("  本会话暂无路由请求", muted("  使用 Router 模型后，这里会显示主会话和子代理的用量。"));
+                } else {
+                  lines.push(`  ${theme.bold("全部模型")}  ${muted("主会话 + 子代理")}`,
+                    `  请求 ${accent(String(requests))}   已出流 ${accent(String(commits))}   出流中 ${active}`,
+                    `  已知 Tokens ${accent(tokens.toLocaleString("en-US"))}${missing ? warning(`   ${missing} 次未返回用量`) : ""}`,
+                    `  ${rule}`, `  ${theme.bold("请求占比")}  ${muted("按渠道 / 模型 · 含重试")}`);
+                  stats.sort((a, b) => b.requests - a.requests);
+                  const perPage = Math.max(1, Math.floor((ui.size().rows - lines.length - 6) / 3));
+                  pages = Math.ceil(stats.length / perPage);
+                  page = Math.min(page, pages - 1);
+                  const size = compact ? 8 : 16;
+                  for (const row of stats.slice(page * perPage, (page + 1) * perPage)) {
+                    const fraction = row.requests / requests;
+                    const fill = Math.round(fraction * size);
+                    const bar = accent("█".repeat(fill)) + dim("─".repeat(size - fill));
+                    const speed = row.lastTps === undefined ? "—" : `${row.lastTps.toFixed(1)} tok/s`;
+                    const ttft = row.commits ? `${(row.lastTtftMs / 1000).toFixed(2)}s` : "—";
+                    lines.push(`  ${bar} ${Math.round(fraction * 100).toString().padStart(3)}%  ${theme.bold(row.channelId)} ${muted("/ " + row.modelId)}`,
+                      `    请求 ${row.requests}   已出流 ${row.commits}   Tokens ${row.missing ? warning(row.tokens ? `${row.tokens}+?` : "未返回") : row.tokens}`,
+                      muted(`    最近首字 ${ttft}   最近速度 ${speed}`));
+                  }
+                }
+                const paging = requests && pages > 1 ? `   ↑↓ 翻页 ${page + 1}/${pages}` : "";
+                return [...lines, `  ${rule}`, dim(`  Esc 退出   Tab 切换${paging}`)];
+              }
               const header = [
                 `  ${theme.bold("Router")}   ${title}${compact ? "" : dim("     Tab 切换")}`,
                 `  ${rule}`,
@@ -665,7 +709,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
                   return `${dim(String(j+1).padEnd(3))}${index === cursor ? theme.bold(id) : id}  ${color(pad(status,12))}${b?.stale ? warning(pad(amount,12)) : pad(amount,12)}${tier}${metrics}`;
                 });
                 if (!lines.length) hint = model ? "无匹配渠道 · Ctrl+U 清空" : "请先在 /model 选择 router 模型";
-              } else if (tab === 1) {
+              } else {
                 lines = settings.map((setting,j) => {
                   const value = setting.value();
                   const action = value === "执行";
@@ -674,7 +718,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
                   return `${label}${action ? muted(control) : accent(control)}`;
                 });
                 hint = settings[cursor]!.hint;
-              } else lines = usage().map(line => /^(本会话|当前模型)/.test(line) ? theme.bold(accent(line)) : line);
+              }
               const limit = Math.max(2, Math.min(12, ui.size().rows - header.length - 7));
               const start = Math.max(0, Math.min(cursor - Math.floor(limit / 2), lines.length - limit));
               const body = lines.slice(start,start + limit).map((line,j) => {
@@ -684,7 +728,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
                 const cells = plain.length + (plain.match(/[一-龥]/g)?.length ?? 0);
                 return `  ${theme.bg("selectedBg", row + " ".repeat(Math.max(0, span - cells)))}`;
               });
-              const keys = tab === 0 ? "Enter 启停/解锁   ←→ 调序   * 余额" : tab === 1 ? "←→ 修改   Enter 应用" : "↑↓ 滚动";
+              const keys = tab === 0 ? "Enter 启停/解锁   ←→ 调序   * 余额" : "←→ 修改   Enter 应用";
               return [...header, ...body, `  ${rule}`, `  ${notice ? accent(notice) : muted(hint)}`,
                 `  ${confirm ? warning(`确认${confirm}？ Enter 确认 · Esc 退出`) : dim(`Esc 退出   ${compact ? "Tab 切换   " : ""}${keys}`)}`];
             },
