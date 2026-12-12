@@ -402,8 +402,8 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   const refreshStatus = (ctx: ExtensionContext) => {
     current = ctx;
     const active = ctx.model?.provider === PROVIDER;
-    const columns = Math.min(120, process.stdout.columns || 120);
-    ctx.ui.setStatus("router", active ? formatStatus(ctx.model!.id, channels, { compact: true, columns }) : undefined);
+    const columns = process.stdout.columns || 120;
+    ctx.ui.setStatus("router", active ? formatStatus(ctx.model!.id, channels, { compact: true, columns, color: !process.env.NO_COLOR }) : undefined);
   };
   const unsubscribe = state.subscribe(() => {
     if (current) refreshStatus(current);

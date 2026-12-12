@@ -22,6 +22,7 @@ export interface SessionUsage extends Pick<ChannelConfig, "apiKeyEnv" | "baseUrl
   modelId: string;
   tier: NonNullable<ChannelConfig["tier"]>;
   commits: number;
+  tokens: number;
   lastTtftMs: number;
   lastTps?: number;
   lastUsedAt: number;
@@ -59,7 +60,7 @@ export class RouterState {
   recordCommit(modelId: string, channel: ChannelConfig, ttftMs: number, now = Date.now()): SessionUsage {
     const key = `${modelId}\0${channel.id}`;
     const previous = this.usage.get(key);
-    const row: SessionUsage = previous ?? { modelId, channelId: channel.id, commits: 0, inFlight: 0,
+    const row: SessionUsage = previous ?? { modelId, channelId: channel.id, commits: 0, tokens: 0, inFlight: 0,
       apiKeyEnv: channel.apiKeyEnv, baseUrl: channel.baseUrl, tier: channel.tier ?? "standard",
       lowBalanceUsd: channel.lowBalanceUsd, headers: withoutCredentials(channel.headers),
       lastTtftMs: ttftMs, lastUsedAt: now };

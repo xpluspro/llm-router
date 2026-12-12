@@ -76,16 +76,16 @@ Each eligible channel gets one attempt in priority order, with 120 seconds to pr
 
 ## Session dashboard
 
-`出流中` lists only streams with actual output, including concurrent subagents in the same process. When idle, `上次` identifies the last completed stream. See `/router status` for earlier channels and high-price history. Balance pauses are labeled separately. Missing balances show `余额未知`.
+The footer groups models and same-process agents by channel: `● micu-cheap $5.73 32次/186k 1.2s 36t/s`. A dot marks live output. Requests count at first meaningful output; token totals use reported usage including cache once, not estimates. `/clear` resets the counters. Narrow screens drop historical timings, then fold older entries into `+N`. `/router status` shows exact counts per model.
 
 The time is TTFT for the successful attempt. Speed is the last valid sample (at least 30 tokens and 1 second) for that channel and model. Narrow terminals drop speed and timing before balances.
 
 Both `providers[]` and `models.<model>.channels[]` accept these optional settings. Neither affects routing order:
 
-- `tier`: `standard` (default) or `expensive`. Expensive routes show `高价`.
-- `lowBalanceUsd`: a positive number (default `2`). `⚠ 4zapi 低余额 $1.20` warns below that threshold without pausing requests. `⛔ 4zapi 余额不足` instead indicates a billing rejection during inference; top up and run `/router recover 4zapi`.
+- `tier`: `standard` (default) or `expensive`. Expensive routes retain `⚠` in the footer.
+- `lowBalanceUsd`: a positive number (default `2`). `4zapi 低余额 $1.20` warns below that threshold without pausing requests. `4zapi 余额不足` instead indicates a billing rejection during inference; top up and run `/router recover 4zapi`.
 
-Balances are **remaining credit**, not the cost of the turn. On first output and at turn end when due, omp queries `GET <origin>/api/usage/token` in the background using the channel's Bearer token and configured `User-Agent` (default `omp-smart-provider/0.1`). The result is shared for 60 seconds per origin and key variable. The smaller of token and valid user quota is shown at 500,000 units per USD; unlimited tokens show `不限额`. A failed or timed-out lookup (5 seconds) leaves the last known balance marked `过期`, or omits it if unknown. This lookup never pauses or cools a channel.
+Balances are **remaining credit**, not the cost of the turn. On first output and at turn end when due, omp queries `GET <origin>/api/usage/token` in the background using the channel's Bearer token and configured `User-Agent` (default `omp-smart-provider/0.1`). The result is shared for 60 seconds per origin and key variable. The smaller of token and valid user quota is shown at 500,000 units per USD; unlimited tokens show `不限额`. A failed or timed-out lookup (5 seconds) leaves the last known balance marked `过期`, or shows `余额未知` if unknown. This lookup never pauses or cools a channel.
 
 Use `/router status` or `/router-status` for two views: actual session usage by channel and model (commit count, balance, TTFT, TPS and warnings), then the current model's pool in configured order with availability, remaining cooldowns and historical throughput. Use `/router refresh` to re-discover models without restarting omp.
 

@@ -321,7 +321,7 @@ test("HTTP 402 pauses the shared key across models until immediate recovery with
   });
   await expectBackup(h.request());
   assert.equal(h.state.isBalanceBlocked(primary.apiKeyEnv), true);
-  assert.match(formatStatus(model.id, config(), { compact: true, state: h.state }), /上次 backup.*暂停 primary 余额不足/);
+  assert.match(formatStatus(model.id, config(), { compact: true, state: h.state }), /backup.*primary 余额不足/);
   assert.equal(h.cooldown(), 0);
   funded = true;
   h.clock.advance(3_600_000);
@@ -374,43 +374,47 @@ test("TTFT starts at each attempt, excludes empty events and preserves last vali
   const footer = () => formatStatus(model.id, config(), { compact: true, state: h.state });
   assert.equal(footer(), "Router · 待出流");
   await h.request().result();
-  assert.match(footer(), /^上次 backup .*0.8s · 42t\/s/);
+  assert.match(footer(), /^backup .*0.8s 42t\/s/);
   tokens = 29;
   await h.request().result();
-  assert.match(footer(), /^上次 backup .*0.8s · 42t\/s/);
+  assert.match(footer(), /^backup .*0.8s 42t\/s/);
   assert.match(formatStatus(model.id, config(), { state: h.state }), /本会话实际使用\nbackup\s+logical\s+出流 2 次.*TTFT 0.8s.*TPS 42t\/s\n当前模型路由池.*历史 TPS/);
   h.state.clearSessionUsage();
   await h.request().result();
-  assert.match(footer(), /^上次 backup .*\(0.8s\)$/);
+  assert.match(footer(), /^backup .*0.8s$/);
   assert.match(formatStatus(model.id, config(), { state: h.state }), /42.0 tok\/s/);
 });
 
-test("only live streams or the last completion appear; history remains in details", () => {
+test("channels aggregate concurrent models and preserve risks when folding history", () => {
   const state = new RouterState();
-  const footer = () => formatStatus(model.id, config(), { state, compact: true, columns: 32 });
-  const exp = state.recordCommit("astra", { ...backup, id: "cctq-exp", tier: "expensive" }, 500);
-  const child = state.recordCommit("other", primary, 720);
-  assert.match(footer(), /^出流中 primary.*高价 cctq-exp/);
-  state.finishCommit(child);
-  assert.doesNotMatch(footer(), /primary/);
+  const footer = (columns = 180) => formatStatus(model.id, config(), { state, compact: true, columns });
+  const first = state.recordCommit("astra", primary, 800);
+  const second = state.recordCommit("neon", primary, 500);
+  const exp = state.recordCommit("astra", { ...backup, tier: "expensive" }, 700);
+  assert.match(footer(), /^● ⚠ backup.*● primary 余额未知 2次\/0/);
   state.finishCommit(exp);
-  assert.match(footer(), /^上次 高价 cctq-exp/);
-  state.finishCommit(state.recordCommit("other", primary, 700));
-  assert.doesNotMatch(footer(), /cctq-exp/);
-  assert.match(formatStatus(model.id, config(), { state }), /cctq-exp.*高价/);
+  state.finishCommit(second);
+  state.finishCommit(state.recordCommit("m", { ...backup, id: "old" }, 300));
+  assert.match(footer(48), /^● primary.*⚠ backup.*\+1$/);
+  state.finishCommit(first);
+  assert.doesNotMatch(footer(), /●|astra|neon/);
   state.clearSessionUsage();
   assert.equal(footer(), "Router · 待出流");
 });
 
-test("short model names only disambiguate shared channels and fall back to full names on collisions", () => {
-  const state = new RouterState();
-  const footer = () => formatStatus(model.id, config(), { compact: true, state });
-  state.recordCommit("gpt-6.2-astra", primary, 1200);
-  assert.match(footer(), /^出流中 primary 余额未知/);
-  state.recordCommit("gemini-4-neon", primary, 800);
-  assert.match(footer(), /neon@primary.*astra@primary/);
-  state.recordCommit("gpt-6.3-astra", primary, 900);
-  assert.match(footer(), /gpt-6.3-astra@primary.*gpt-6.2-astra@primary/);
+test("terminal usage counted once including cache, without estimating missing tokens", async () => {
+  let n = 0;
+  const h = harness(async function* (attempt) {
+    for await (const event of successful(attempt)) {
+      if (event.type === "done") Object.assign(event.message.usage, {
+        totalTokens: n === 0 ? 1200 : 0, input: 100, output: 100, cacheRead: 900, cacheWrite: 100, tokensMissing: n++ === 2,
+      });
+      yield event;
+    }
+  });
+  for (let j = 0; j < 3; j++) await h.request().result();
+  assert.match(formatStatus(model.id, config(), { state: h.state, compact: true }), /primary .*3次\/2.4k/);
+  assert.match(formatStatus(model.id, config(), { state: h.state }), /2400 tokens/);
 });
 
 test("balance updates the dashboard without delaying output, warns below threshold but never pauses", async () => {
@@ -428,11 +432,11 @@ test("balance updates the dashboard without delaying output, warns below thresho
     state.subscribe(update.resolve);
     pending.resolve(Response.json({ data: { total_available: 600_000 } }));
     await update.promise;
-    assert.match(footer(), /^上次 primary 低余额 \$1.20/);
+    assert.match(footer(), /^primary 低余额 \$1.20/);
     assert.equal(state.isBalanceBlocked(channel.apiKeyEnv), false);
     state.clearSessionUsage();
     await route(model, context, {}, config([{ ...channel, lowBalanceUsd: 1.2 }]), "parent").result();
-    assert.match(footer(), /^上次 primary \$1.20/);
+    assert.match(footer(), /^primary \$1.20/);
   } finally {
     delete process.env.TEST_FOOTER_KEY;
   }

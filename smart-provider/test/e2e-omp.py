@@ -200,7 +200,7 @@ def balance(ui, relay):
     for command in ("/router", "/router status", "/router-status"):
         ui.command(command, r"1\s+primary\s+就绪")
     ui.turn("First request", "B1-FALLBACK")
-    ui.until(lambda s: any("backup $7.84 (" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
+    ui.until(lambda s: any("backup $7.84 1次/" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
     ui.command("/router status", r"(?s)本会话实际使用\s+backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足")
     ui.turn("Try again", "B2-STILL-BACKUP")
     ui.command("/router recover primary", "已解除余额暂停")
@@ -225,14 +225,14 @@ def limits(ui, relay):
 def precommit(ui, relay):
     relay.plan.extend([Reply("primary", "empty"), Reply("middle", "error"), Reply("backup", "ok", "P1-SURVIVED")])
     ui.turn("An empty stop then stream error must fail over", "P1-SURVIVED")
-    ui.see("backup $7.84 (")
+    ui.see("backup $7.84 1次/")
     ui.command("/router status", r"(?s)1\s+primary\s+冷却.*?2\s+middle\s+冷却")
 
 
 def postcommit(ui, relay):
     relay.plan.append(Reply("primary", "error", "C1-PARTIAL"))
     ui.turn("Fail after content", "E2E upstream stream broke")
-    ui.see("primary $7.84 (")
+    ui.see("primary $7.84 1次/")
     ui.command("/router status", r"1\s+primary\s+冷却")
 
 
