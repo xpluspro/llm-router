@@ -209,6 +209,10 @@ def balance(ui, relay):
     ui.panel(r"已停用", [("Enter", "已停用")])
     ui.panel(r"1\s+primary\s+就绪", [("Enter", "下次 primary")])
     ui.panel(r"2\s+primary", [("Right", "下次 alias")])
+    ui.panel(r"2\s+primary\s+已停用", [("Down Enter", "已停用"),
+        ("Tab Down Down Down Down Down Down Down Enter", "确认重新发现"),
+        ("Enter", "已重新加载静态配置"), ("Tab Tab", "输入渠道名筛选")])
+    ui.panel(r"2\s+primary\s+就绪", [("Down Enter", "下次 alias")])
     ui.panel(r"1\s+primary", [("Down Left", "下次 primary")])
     ui.turn("First request", "B1-FALLBACK")
     ui.until(lambda s: any("backup $7.84 1次/" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")

@@ -401,8 +401,8 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
     },
   });
 
-  const defaults = new Map<string, ChannelConfig[]>();
-  const disabled = new Set<ChannelConfig>();
+  let defaults = new Map<string, ChannelConfig[]>();
+  let disabled = new Set<ChannelConfig>();
   const registerRouterProvider = () => {
     const models = providerModels(channels);
     const firstChannel = Object.values(channels.models)[0]?.channels[0]
@@ -499,11 +499,26 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
     const base = loadChannelsConfig(configPath);
     const { config, discovery } = managed ? { config: base, discovery: undefined } : await resolveChannelsConfig(base, configPath, { forceRefresh: true });
     if (!Object.keys(config.models).length) return "没有可用模型，保留原配置";
+    const nextDisabled = new Set<ChannelConfig>();
+    const nextDefaults = new Map<string, ChannelConfig[]>();
+    for (const [id, model] of Object.entries(config.models)) {
+      const previous = channels.models[id]?.channels;
+      if (!previous) continue;
+      const rank = new Map(previous.map((c, i) => [c.id, i]));
+      for (const channel of model.channels) {
+        const index = rank.get(channel.id);
+        if (index !== undefined && disabled.has(previous[index]!)) nextDisabled.add(channel);
+      }
+      if (defaults.has(id)) {
+        nextDefaults.set(id, model.channels.slice());
+        model.channels.sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
+      }
+    }
+    disabled = nextDisabled;
+    defaults = nextDefaults;
     channels.models = config.models;
     channels.providers = base.providers;
     channels.discovery = base.discovery;
-    disabled.clear();
-    defaults.clear();
     registerRouterProvider();
     return discovery ? formatDiscoverySummary(config.models, discovery) : "已重新加载静态配置";
   };
@@ -573,7 +588,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
         { name: "自动续跑", value: () => state.resumeLimit ? `${state.resumeLimit} 次` : "关闭",
           hint: "自动保存 · 中断后连续续跑上限，Esc 取消不续跑", change: (dir: number) => cycle("resumeLimit", dir) },
         { name: "恢复渠道", value: () => "执行", hint: "恢复当前模型的顺序和启用状态", change: reset },
-        { name: "重新发现", value: () => "执行", hint: "刷新模型目录并重置临时渠道调整", warn: () => true, change: reload },
+        { name: "重新发现", value: () => "执行", hint: "保留已有渠道的顺序和启停状态", warn: () => true, change: reload },
       ];
 
       try {

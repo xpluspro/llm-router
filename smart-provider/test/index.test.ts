@@ -169,7 +169,7 @@ test("interrupted router turns continue once, respecting cancellation, pending i
   try {
     for (const limit of [0, 1, 5]) {
       state.resumeLimit = limit;
-      const before = sent.length;
+      const before: number = sent.length;
       for (let i = 0; i <= limit; i++) await timeout();
       assert.equal(sent.length - before, limit);
     }
