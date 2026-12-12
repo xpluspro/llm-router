@@ -64,21 +64,15 @@ Provide keys through the environment available to omp (or its private `.env`), n
 
 ## Routing a turn
 
-The first healthy channel in configuration order receives the request. The extension buffers startup events until the stream contains text, thinking or a tool call. An empty termination or a pre-output failure advances to the next candidate. After the first semantic event the turn stays on its channel. Pressing Esc cancels the upstream request.
+The first healthy channel in configuration order receives the request. Each eligible channel is attempted at most once per turn, with a single 120-second deadline for the first meaningful event (non-empty text, thinking, or tool call). The extension buffers startup events until that first meaningful event arrives. Once committed, the turn stays on that channel and is never replayed.
 
-Standard channels allow 10 seconds for response headers; reasoning channels use their first-output budget unless `headerTimeoutMs` is set. The first semantic event has a separate deadline of 20 seconds for standard models and 45 seconds for reasoning models, plus 4 seconds per full 10,000 estimated input tokens, up to 120 seconds. Both deadlines start with the attempt. A successful backup turn above 8,000 input tokens binds the session to that channel for 20 minutes of inactivity.
+- **Empty streams (`no data`) and non-user disconnects (`client gone`):** If a stream ends without meaningful output, times out before first output, returns an upstream error, or drops while `options.signal?.aborted` is `false`, the channel enters a 60-second cooldown. If nothing was committed yet, the router silently advances to the next channel in the same turn; if output already started, the error is surfaced and the channel still cools down for subsequent turns.
+- **User cancellation (Esc):** When `options.signal?.aborted` is `true`, the router aborts the upstream request and exits immediately without cooling down the channel or trying backups.
+- **Pre-response transport failures and HTTP 400:** Fail over for the current turn without cooling down the channel so a brief local disconnect or shared bad request does not lock out healthy channels.
+- **Slow streams (soft demotion):** When a stream completes with at least 30 output tokens over at least 1 second and measures `<= 15 tok/s`, the result is kept intact and the channel is demoted behind faster channels for 120 seconds. If it is the only available channel, it remains usable.
+- **Billing and rate limits:** An explicit insufficient-balance response (HTTP 402 or billing message) pauses every channel sharing that `apiKeyEnv` until you run `/router recover <channel>`. Rate limits and quota errors honor `Retry-After` (or default to 60 seconds). Cooldowns expire naturally without synthetic probe requests.
 
-Network failures, local deadlines, request errors and ambiguous gateway failures can move a turn to a backup without opening a circuit. If all attempts fail, the router reports each channel’s HTTP status or failure stage. After restoring connectivity you can retry immediately. Credential refusals, rate limits, quota and explicit billing faults still affect channel health.
-
-When every eligible channel times out before delivering output, the router tries another round with longer startup deadlines, up to 120 seconds per attempt. This is not a two-minute limit on the whole turn: attempts run sequentially. Cancel to stop waiting. Mixed failures do not trigger this retry, and the router never replays a response after it has started delivering output.
-
-A successful but slow stream is a preference signal, not an outage. A faster alternative can be preferred, but the only available channel remains usable on the next turn. Reported token usage and observed stream timing describe the upstream interface; a relay may account for hidden reasoning or buffer output.
-
-Recovery uses traffic as its trigger. Before returning to an expired channel, the extension requests a short response with a random nonce and the model's normal short-prompt first-output deadline. The output limit is five tokens, or 25 for reasoning models. A local connection failure during a probe does not extend the cooldown. A healthy long-context session binding takes precedence over recovery of a higher-priority channel.
-
-Use `/router-status` (or `/router status`) to inspect cooldown, recent throughput and the current session's channel binding. Run `/router refresh` to force re-discovery from all configured providers and update registered models without restarting omp. In-memory state lasts for the omp process. Independent terminal processes have separate state.
-
-An explicit insufficient-balance response pauses every channel using the same `apiKeyEnv` in this omp process. A separate key at the same relay remains eligible. After topping up the named channel, run `/router recover <channel>` for one short check. Ordinary rate limits and ambiguous quota errors recover automatically on demand after `Retry-After` or a backoff. The footer identifies the channel that delivered output separately from any channel requiring attention. `/router-status` lists all channels. Once output has started the current request is never replayed.
+Use `/router-status` (or `/router status`) to inspect channel health and recent throughput, and `/router refresh` to re-discover models without restarting omp. In-memory state lasts for the omp process.
 
 ## Focused local checks
 

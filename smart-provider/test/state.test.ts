@@ -1,151 +1,99 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { INITIAL_FAULT_COOLDOWN_MS, MAX_PROBE_BACKOFF_MS, RouterState, STICKY_TTL_MS, getState } from "../src/state.js";
+import { RouterState } from "../src/state.js";
 
-test("sticky backup routes are isolated by session and model and expire at twenty minutes", () => {
+test("the first fault cools only its model/channel pair for exactly 60 seconds", () => {
   const state = new RouterState();
-  state.rememberBackup("logical", "session-a", "backup", 10_000);
-  assert.equal(state.sticky("logical", "session-a", 10_000 + STICKY_TTL_MS - 1), "backup");
-  assert.equal(state.sticky("other", "session-a", 10_000), undefined);
-  assert.equal(state.sticky("logical", "session-b", 10_000), undefined);
-  assert.equal(state.sticky("logical", "session-a", 10_000 + STICKY_TTL_MS), undefined);
-  state.rememberBackup("logical", "session-a", "backup", 0);
-  state.clearSession("session-a");
-  assert.equal(state.sticky("logical", "session-a", 0), undefined);
+  state.recordFailure("a", "primary", 100);
+  assert.equal(state.cooldownRemaining("a", "primary", 100), 60_000);
+  assert.equal(state.isCooling("b", "primary", 100), false);
+  assert.equal(state.isCooling("a", "backup", 100), false);
+  assert.equal(state.isCooling("a", "primary", 60_099), true);
+  assert.equal(state.isCooling("a", "primary", 60_100), false);
+  const [row] = state.snapshot("a", [{ id: "primary" }], 60_100);
+  assert.equal(row!.state, "ready");
+  assert.equal(row!.reason, undefined);
+  assert.equal(row!.cooldown, 0);
 });
 
-test("only measured slow streams affect ranking, never availability", () => {
+test("a success that started before a new fault cannot clear it or change its TPS", () => {
   const state = new RouterState();
-  state.recordSuccess("m", "short", 999, 30, 0, 1_000);
-  state.recordSuccess("m", "few", 2_000, 29, 0, 1_000);
-  state.recordSuccess("m", "slow", 2_000, 30, 0, 1_000);
-  state.recordSuccess("m", "fast", 1_000, 30, 0, 1_000);
-  assert.equal(state.snapshot("m", [{ id: "short" }], 1_000)[0]!.tps, undefined);
-  assert.equal(state.snapshot("m", [{ id: "few" }], 1_000)[0]!.tps, undefined);
-  assert.equal(state.isSlow("m", "short", 1_000), false);
-  assert.equal(state.isSlow("m", "few", 1_000), false);
-  assert.equal(state.isSlow("m", "slow", 1_000), true);
-  assert.equal(state.snapshot("m", [{ id: "slow" }], 1_000)[0]!.state, "ready");
-  assert.equal(state.needsProbe("m", "slow"), false);
-  assert.equal(state.isSlow("m", "slow", 121_000), false);
-  state.recordSuccess("m", "slow", 1_000, 31, state.revision("m", "slow"), 2_000);
-  assert.equal(state.isSlow("m", "slow", 2_000), false);
-  assert.equal(state.isSlow("m", "fast", 1_000), false);
-  assert.equal(state.snapshot("m", [{ id: "fast" }], 1_000)[0]!.tps, 30);
+  const revision = state.revision("a", "primary");
+  state.recordFailure("a", "primary", 1_000, { kind: "rate" });
+  state.recordSuccess("a", "primary", 2_000, 30, revision, 2_000);
+  const [row] = state.snapshot("a", [{ id: "primary" }], 2_000);
+  assert.equal(row!.state, "cooldown");
+  assert.equal(row!.reason, "rate");
+  assert.equal(row!.cooldown, 59_000);
+  assert.equal(row!.tps, undefined);
+  assert.equal(row!.success, 1);
 });
 
-test("attributable faults need two recent failures without an intervening success", () => {
+test("TPS ignores short or small samples; 15 tok/s demotes without blocking for exactly 120s", () => {
   const state = new RouterState();
-  const fault = { kind: "other" } as const;
-  state.recordFailure("m", "ch", 0, fault);
-  assert.equal(state.needsProbe("m", "ch"), false);
-  state.recordFailure("m", "ch", 60_000, fault); // The first observation has expired.
-  assert.equal(state.needsProbe("m", "ch"), false);
-  state.recordSuccess("m", "ch", 1, 0, state.revision("m", "ch"), 60_001);
-  state.recordFailure("m", "ch", 60_002, fault);
-  assert.equal(state.needsProbe("m", "ch"), false);
-  state.recordFailure("m", "ch", 60_003, fault);
-  assert.equal(state.cooldownRemaining("m", "ch", 60_003), INITIAL_FAULT_COOLDOWN_MS);
+  state.recordSuccess("m", "short", 999, 30, 0, 2_000);
+  state.recordSuccess("m", "few", 2_000, 29, 0, 2_000);
+  state.recordSuccess("m", "slow", 2_000, 30, 0, 2_000);
+  const channels = [{ id: "short" }, { id: "few" }, { id: "slow" }];
+  const rows = state.snapshot("m", channels, 2_000);
+  assert.deepEqual(rows.map(row => row.tps), [undefined, undefined, 15]);
+  assert.deepEqual(rows.map(row => row.state), ["ready", "ready", "slow"]);
+  assert.equal(state.isCooling("m", "slow", 2_000), false);
+  assert.equal(state.isSlow("other", "slow", 2_000), false);
+  assert.equal(state.isSlow("m", "slow", 121_999), true);
+  assert.equal(state.isSlow("m", "slow", 122_000), false);
 });
 
-test("half-open trials are single-flight, double failed revival backoff, and cap at ten minutes", () => {
+test("only a measured fast stream clears an active demotion", () => {
   const state = new RouterState();
-  state.recordFailure("m", "ch", 0, { kind: "rate" });
-  assert.equal(state.beginProbe("m", "ch", INITIAL_FAULT_COOLDOWN_MS - 1), undefined);
-  let now = INITIAL_FAULT_COOLDOWN_MS;
-  let expected = INITIAL_FAULT_COOLDOWN_MS;
-  for (let i = 0; i < 6; i++) {
-    const lease = state.beginProbe("m", "ch", now);
-    assert.notEqual(lease, undefined);
-    assert.equal(state.beginProbe("m", "ch", now), undefined);
-    state.endProbe("m", "ch", lease!, false, now);
-    expected = Math.min(MAX_PROBE_BACKOFF_MS, expected * 2);
-    assert.equal(state.cooldownRemaining("m", "ch", now), expected);
-    now += expected;
-  }
-  const lease = state.beginProbe("m", "ch", now)!;
-  state.endProbe("m", "ch", lease, true, now);
-  assert.equal(state.needsProbe("m", "ch"), false);
+  state.recordSuccess("m", "ch", 3_000, 30, 0, 3_000);
+  state.recordSuccess("m", "ch", 999, 30, 0, 4_000);
+  state.recordSuccess("m", "ch", 1_000, 29, 0, 5_000);
+  assert.equal(state.isSlow("m", "ch", 5_000), true);
+  assert.equal(state.snapshot("m", [{ id: "ch" }], 5_000)[0]!.tps, 10);
+  state.recordSuccess("m", "ch", 1_000, 30, 0, 6_000);
+  assert.equal(state.isSlow("m", "ch", 6_000), false);
+  assert.equal(state.snapshot("m", [{ id: "ch" }], 6_000)[0]!.tps, 30);
 });
 
-test("shared channel IDs do not share models; stale concurrent successes cannot close a new circuit", () => {
+test("a balance block follows the credential across models until explicitly cleared", () => {
   const state = new RouterState();
-  const revision = state.revision("a", "ch");
-  state.recordFailure("a", "ch", 0);
-  state.recordSuccess("a", "ch", 1_000, 60, revision, 0);
-  state.recordFailure("a", "ch", 0);
-  state.recordSuccess("a", "ch", 1_000, 60, revision, 0);
-  assert.equal(state.isCooling("a", "ch", 0), true);
-  assert.equal(state.isCooling("b", "ch", 0), false);
-  const lease = state.beginProbe("a", "ch", INITIAL_FAULT_COOLDOWN_MS)!;
-  state.endProbe("a", "ch", lease, undefined, INITIAL_FAULT_COOLDOWN_MS);
-  assert.equal(state.snapshot("a", [{ id: "ch" }], INITIAL_FAULT_COOLDOWN_MS)[0]!.state, "awaiting probe");
-  assert.equal(getState(), getState());
+  const primary = { id: "primary", apiKeyEnv: "KEY_A" };
+  const alias = { ...primary, id: "alias" };
+  const independent = { ...primary, apiKeyEnv: "KEY_B" };
+  state.recordFailure("a", primary.id, 0, { kind: "balance" }, primary.apiKeyEnv);
+  assert.equal(state.isBalanceBlocked("KEY_A"), true);
+  assert.equal(state.isCooling("a", primary.id, 0), false);
+  const rows = state.snapshot("b", [alias, independent], 86_400_000);
+  assert.deepEqual(rows.map(row => row.state), ["balance", "ready"]);
+  assert.equal(rows[0]!.reason, "balance");
+  assert.equal(state.clearBalanceBlock("KEY_B"), false);
+  assert.equal(state.clearBalanceBlock("KEY_A"), true);
+  assert.equal(state.snapshot("a", [primary], 86_400_000)[0]!.state, "ready");
+  assert.equal(state.snapshot("b", [alias], 86_400_000)[0]!.state, "ready");
+  assert.equal(state.clearBalanceBlock("KEY_A"), false);
 });
 
-test("a balance fault blocks only the shared credential, with no timer or automatic revival", () => {
-  const state = new RouterState();
-  const shared = { id: "primary", apiKeyEnv: "KEY_A" };
-  const independent = { id: "primary", apiKeyEnv: "KEY_B" };
-  state.recordFailure("a", shared.id, 0, { kind: "other" });
-  state.recordFailure("a", shared.id, 0, { kind: "balance" }, shared.apiKeyEnv);
-  assert.equal(state.beginProbe("a", shared.id, MAX_PROBE_BACKOFF_MS * 100), undefined);
-  assert.equal(state.snapshot("b", [shared], MAX_PROBE_BACKOFF_MS * 100)[0]!.state, "balance");
-  assert.equal(state.snapshot("b", [shared], 0)[0]!.reason, "balance");
-  assert.equal(state.snapshot("b", [independent], 0)[0]!.state, "ready");
-  assert.equal(state.beginBalanceCheck(independent.apiKeyEnv), false);
-  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
-  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), false);
-  state.recordFailure("b", "alias", 2, { kind: "balance" }, shared.apiKeyEnv);
-  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), false);
-  state.endBalanceCheck(shared.apiKeyEnv, true);
-  assert.equal(state.isBalanceBlocked(shared.apiKeyEnv), true);
-  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
-  state.endBalanceCheck(shared.apiKeyEnv, false);
-  assert.equal(state.isBalanceBlocked(shared.apiKeyEnv), true);
-  assert.equal(state.beginBalanceCheck(shared.apiKeyEnv), true);
-  state.endBalanceCheck(shared.apiKeyEnv, true);
-  state.recordFailure("a", shared.id, 3, { kind: "other" }); // Recovery starts with fresh evidence.
-  assert.equal(state.snapshot("a", [shared], 3)[0]!.state, "ready");
-  assert.equal(state.snapshot("b", [{ ...shared, id: "alias" }], 3)[0]!.state, "ready");
-});
+for (const kind of ["rate", "quota"] as const) {
+  test(`${kind} honors long and zero Retry-After values without shortening an existing deadline`, () => {
+    const state = new RouterState();
+    state.recordFailure("m", "ch", 100, { kind, retryAfterMs: 3_600_000 }, "KEY");
+    assert.equal(state.cooldownRemaining("m", "ch", 100), 3_600_000);
+    state.recordFailure("m", "ch", 200, { kind, retryAfterMs: 1_000 }, "KEY");
+    state.recordFailure("m", "ch", 300, { kind, retryAfterMs: 0 }, "KEY");
+    assert.equal(state.snapshot("m", [{ id: "ch" }], 300)[0]!.reason, kind);
+    assert.equal(state.cooldownRemaining("m", "ch", 3_600_099), 1);
+    assert.equal(state.isCooling("m", "ch", 3_600_100), false);
+    state.recordFailure("m", "ch", 3_600_100, { kind, retryAfterMs: 0 }, "KEY");
+    assert.equal(state.isCooling("m", "ch", 3_600_100), false);
+    assert.equal(state.isBalanceBlocked("KEY"), false);
+  });
 
-test("a half-open trial that discovers insufficient balance needs only manual recovery", () => {
-  const state = new RouterState();
-  state.recordFailure("m", "ch", 0, { kind: "rate" });
-  const lease = state.beginProbe("m", "ch", INITIAL_FAULT_COOLDOWN_MS)!;
-  state.endProbe("m", "ch", lease, false, INITIAL_FAULT_COOLDOWN_MS, { kind: "balance" }, "KEY");
-  assert.equal(state.needsProbe("m", "ch"), false);
-  assert.equal(state.beginBalanceCheck("KEY"), true);
-  state.endBalanceCheck("KEY", true);
-  assert.equal(state.snapshot("m", [{ id: "ch", apiKeyEnv: "KEY" }], INITIAL_FAULT_COOLDOWN_MS)[0]!.state, "ready");
-});
-
-test("rate and ambiguous quota honor outstanding Retry-After deadlines, including long and zero delays", () => {
-  const state = new RouterState();
-  const delay = MAX_PROBE_BACKOFF_MS + 1000;
-  state.recordFailure("m", "ch", 10, { kind: "rate", retryAfterMs: delay }, "KEY");
-  state.recordFailure("m", "ch", 20, { kind: "rate", retryAfterMs: 100 }, "KEY");
-  assert.equal(state.snapshot("m", [{ id: "ch" }], 20)[0]!.reason, "rate");
-  assert.equal(state.beginProbe("m", "ch", delay + 9), undefined);
-  const lease = state.beginProbe("m", "ch", delay + 10)!;
-  state.endProbe("m", "ch", lease, false, delay + 10, { kind: "quota", retryAfterMs: 0 }, "KEY");
-  assert.equal(state.isBalanceBlocked("KEY"), false);
-  assert.equal(state.snapshot("m", [{ id: "ch" }], delay + 10)[0]!.reason, "quota");
-  const next = state.beginProbe("m", "ch", delay + 10)!;
-  assert.notEqual(next, undefined);
-  state.endProbe("m", "ch", next, true, delay + 10);
-  assert.equal(state.snapshot("m", [{ id: "ch" }], delay + 10)[0]!.reason, undefined);
-});
-
-test("without Retry-After, repeated quota and rate failures increase backoff before and after probing", () => {
-  const state = new RouterState();
-  state.recordFailure("m", "ch", 0, { kind: "quota" });
-  assert.equal(state.cooldownRemaining("m", "ch", 0), INITIAL_FAULT_COOLDOWN_MS);
-  state.recordFailure("m", "ch", 10, { kind: "rate" });
-  assert.equal(state.cooldownRemaining("m", "ch", 10), 2 * INITIAL_FAULT_COOLDOWN_MS);
-  const now = 10 + 2 * INITIAL_FAULT_COOLDOWN_MS;
-  const lease = state.beginProbe("m", "ch", now)!;
-  state.endProbe("m", "ch", lease, false, now, { kind: "quota" });
-  assert.equal(state.cooldownRemaining("m", "ch", now), 4 * INITIAL_FAULT_COOLDOWN_MS);
-});
+  test(`${kind} without Retry-After uses 60s even on repeated failures`, () => {
+    const state = new RouterState();
+    state.recordFailure("m", "ch", 10, { kind });
+    assert.equal(state.cooldownRemaining("m", "ch", 10), 60_000);
+    state.recordFailure("m", "ch", 20, { kind });
+    assert.equal(state.cooldownRemaining("m", "ch", 20), 60_000);
+  });
+}

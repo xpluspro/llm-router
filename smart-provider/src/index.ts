@@ -15,7 +15,6 @@ import {
   type ProviderSourceConfig,
 } from "./discovery.js";
 export type { DiscoveryDefaults, DiscoveryOptions, DiscoveryResult, ProviderSourceConfig } from "./discovery.js";
-import { getState } from "./state.js";
 
 export type Protocol = ChannelProtocol;
 
@@ -392,7 +391,6 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
 
   registerRouterProvider();
 
-  const state = getState();
   const refreshStatus = (ctx: ExtensionContext) => {
     current = ctx;
     sessionId = ctx.sessionManager.getSessionId();
@@ -405,7 +403,6 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   pi.on("session_branch", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_clear", (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId();
-    state.clearSession(sessionId);
     for (const key of recent.keys()) if (key.startsWith(`${sessionId}\u0000`)) recent.delete(key);
     refreshStatus(ctx);
   });
@@ -451,7 +448,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
       if (command === "recover" && id && !extra && ctx.model?.provider === PROVIDER) {
         const channel = channels.models[ctx.model.id]?.channels.find(c => c.id === id);
         if (channel) {
-          ctx.ui.notify(await recoverBalance(channel, ctx.model), "info");
+          ctx.ui.notify(recoverBalance(channel), "info");
           refreshStatus(ctx);
           return;
         }

@@ -57,10 +57,7 @@
       "api": "openai-completions",
       "baseUrl": "https://4zapi.com/v1",
       "apiKeyEnv": "FOURZAPI_API_KEY",
-      "headerTimeoutMs": 45000,
-      "include": [
-        "^gemini-"
-      ]
+      "include": ["^gemini-"]
     }
   ]
 }

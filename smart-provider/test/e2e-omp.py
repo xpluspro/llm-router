@@ -28,7 +28,6 @@ class Reply:
     channel: str
     action: str
     text: str = ""
-    probe: bool = False
     retry_after: int | None = None
 
 
@@ -56,19 +55,14 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         channel = request["model"]
-        content = next((m["content"] for m in reversed(request["messages"]) if m["role"] == "user"), "")
-        last_user = content if isinstance(content, str) else "".join(b.get("text", "") for b in content)
-        probe = re.fullmatch(r"Reply OK: [0-9a-f]{4}", last_user) is not None
         with server.lock:
-            server.seen.append((channel, probe, time.monotonic(), last_user[:100]))
+            server.seen.append((channel, time.monotonic()))
             reply = server.plan.popleft() if server.plan else None
             issue = None
-            if not reply or (reply.channel, reply.probe) != (channel, probe):
+            if not reply or reply.channel != channel:
                 issue = f"expected {reply}, got {server.seen[-1]}; calls={server.seen}"
             elif self.headers.get("Authorization") != "Bearer local-" + ("primary" if channel == "alias" else channel):
                 issue = f"wrong credential for {channel}"
-            elif probe and (request.get("max_completion_tokens", request.get("max_tokens")) != 5 or request.get("tools")):
-                issue = "manual/automatic probe carried the wrong output cap or tools"
             if issue:
                 server.errors.append(issue)
         try:
@@ -89,13 +83,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if reply.action in ("hold", "stall-headers", "stall-content"):
-                if reply.action == "stall-content":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
-                    self.wfile.write(b": connected\n\n")
-                    self.wfile.flush()
+            if reply.action == "hold":
                 server.handling.set()
                 self.connection.settimeout(26)
                 try:
@@ -104,8 +92,6 @@ class Handler(BaseHTTPRequestHandler):
                 except ConnectionResetError:
                     server.disconnected.set()
                 return
-            if reply.action == "delayed-ok":
-                time.sleep(1.5)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -127,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
                 chunk({}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
         except (BrokenPipeError, ConnectionResetError):
-            pass  # Cancellation and successful early probe termination close the connection.
+            pass  # Cancellation can close the connection.
 
 
 class TUI:
@@ -185,9 +171,7 @@ class TUI:
 
 def balance(ui, relay):
     relay.plan.extend([Reply("primary", "balance"), Reply("backup", "ok", "B1-FALLBACK"),
-                       Reply("backup", "ok", "B2-STILL-BACKUP"), Reply("primary", "balance", probe=True),
-                       Reply("backup", "ok", "B3-STILL-BACKUP"), Reply("primary", "ok", "OK", probe=True),
-                       Reply("primary", "ok", "B4-RECOVERED")])
+                       Reply("backup", "ok", "B2-STILL-BACKUP")])
     # Each slash alias must render the actual per-channel table, not send an LLM prompt.
     for command in ("/router", "/router status", "/router-status"):
         ui.command(command, r"1\s+primary\s+就绪")
@@ -195,23 +179,22 @@ def balance(ui, relay):
     ui.until(lambda s: any("最近出流 backup" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
     ui.command("/router status", r"2\s+alias\s+余额不足")
     ui.turn("Try again", "B2-STILL-BACKUP")
-    ui.command("/router recover primary", "仍暂停：复检未通过")
-    ui.turn("Try after failed check", "B3-STILL-BACKUP")
-    ui.command("/router recover primary", "余额复检通过，已恢复")
-    ui.turn("Try after top up", "B4-RECOVERED")
+    ui.command("/router recover primary", "已解除余额暂停")
+    relay.plan.append(Reply("primary", "ok", "B3-RECOVERED"))
+    ui.turn("Try after top up", "B3-RECOVERED")
 
 
 def limits(ui, relay):
     delay = 3
-    relay.plan.extend([Reply("primary", "rate", retry_after=delay), Reply("backup", "quota", retry_after=42),
-                       Reply("primary", "ok", "OK", probe=True), Reply("primary", "ok", "L1-RESTORED")])
+    relay.plan.extend([Reply("primary", "rate", retry_after=delay), Reply("backup", "quota", retry_after=42)])
     ui.turn("Run until all routes are unavailable", "无可用渠道")
     screen = ui.screen()
     if not re.search(r"primary 限流 [1-3]s 后可重试", screen) or not re.search(r"backup 额度受限 4[0-2]s 后可重试", screen):
         raise AssertionError("missing per-channel reason/deadline: " + screen[-3500:])
     ui.send("Retry during cooldown")
     ui.until(lambda s: s.count("无可用渠道") >= 2, "second exhausted turn without another upstream call")
-    time.sleep(max(0, relay.seen[0][2] + delay + .15 - time.monotonic()))
+    time.sleep(max(0, relay.seen[0][1] + delay + .15 - time.monotonic()))
+    relay.plan.append(Reply("primary", "ok", "L1-RESTORED"))
     ui.turn("Try after Retry-After", "L1-RESTORED")
 
 
@@ -219,14 +202,14 @@ def precommit(ui, relay):
     relay.plan.extend([Reply("primary", "empty"), Reply("middle", "error"), Reply("backup", "ok", "P1-SURVIVED")])
     ui.turn("An empty stop then stream error must fail over", "P1-SURVIVED")
     ui.see("最近出流 backup")
-    ui.command("/router status", r"2\s+middle\s+就绪")
+    ui.command("/router status", r"(?s)1\s+primary\s+冷却.*?2\s+middle\s+冷却")
 
 
 def postcommit(ui, relay):
     relay.plan.append(Reply("primary", "error", "C1-PARTIAL"))
     ui.turn("Fail after content", "E2E upstream stream broke")
     ui.see("最近出流 primary")
-    ui.command("/router status", r"1\s+primary\s+就绪")
+    ui.command("/router status", r"1\s+primary\s+冷却")
 
 
 def cancel(ui, relay):
@@ -237,42 +220,22 @@ def cancel(ui, relay):
     ui.tmux("send-keys", "-t", ui.name, "Escape")
     if not relay.disconnected.wait(6):
         raise AssertionError("Escape did not cancel the upstream request\n" + ui.screen()[-3500:])
+    # Escape restores the cancelled prompt in the editor. Clear it before pasting a command.
+    ui.until(lambda s: "Working…" not in s, "idle editor after Escape")
+    ui.tmux("send-keys", "-t", ui.name, "C-u")
     ui.command("/router status", r"1\s+primary\s+就绪")
     ui.turn("Continue on the same healthy channel", "X1-SAME-CHANNEL")
-
-
-def deadlines(ui, relay):
-    relay.plan.extend([Reply("primary", "stall-headers"), Reply("middle", "stall-content"), Reply("backup", "ok", "D1-FINISHED")])
-    ui.send("Test independent deadlines")
-    ui.see("D1-FINISHED", timeout=38)
-    header, content, backup = (call[2] for call in relay.seen)
-    assert 9 <= content - header < 14, f"header timeout: {content - header:.1f}s"
-    assert 19 <= backup - content < 25, f"first-content timeout: {backup - content:.1f}s"
-
-
-def sticky(ui, relay):
-    relay.plan.extend([Reply("primary", "rate", retry_after=0), Reply("backup", "ok", "S1-BOUND"),
-                       Reply("backup", "ok", "S2-STAYED")])
-    ui.turn("Acknowledge the following context: " + "routed context " * 2600, "S1-BOUND")
-    ui.see("会话绑定 backup")
-    ui.turn("Continue on the bound channel", "S2-STAYED")
 
 
 def offline(ui, relay):
     relay.plan.extend(Reply(channel, "disconnect") for channel in ("primary", "middle", "backup"))
     relay.plan.append(Reply("primary", "ok", "ONLINE-AGAIN"))
-    ui.turn("Network unavailable", "未熔断")
-    ui.command("/router status", r"3\s+backup\s+就绪")
+    ui.turn("Network unavailable", "未冷却")
+    ui.command("/router status", r"(?s)1\s+primary\s+就绪.*?2\s+middle\s+就绪.*?3\s+backup\s+就绪")
     ui.turn("Network restored", "ONLINE-AGAIN")
 
 
-def adaptive(ui, relay):
-    relay.plan.extend([Reply("primary", "stall-headers"), Reply("primary", "delayed-ok", "LONGER-DEADLINE-WORKED")])
-    ui.turn("Wait for my only channel", "LONGER-DEADLINE-WORKED")
-    ui.command("/router status", r"1\s+primary\s+就绪")
-
-
-CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, sticky, deadlines, offline, adaptive)}
+CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, offline)}
 
 
 @contextmanager
@@ -290,12 +253,10 @@ def isolated(case):
         ids = ["primary", "backup"]
         if case == "balance":
             ids.insert(1, "alias")
-        elif case in ("precommit", "deadlines", "offline"):
+        elif case in ("precommit", "offline"):
             ids.insert(1, "middle")
         channels = [{"id": ch, "protocol": "openai", "baseUrl": f"http://127.0.0.1:{relay.server_port}/v1",
                      "apiKeyEnv": "E2E_" + ("primary" if ch == "alias" else ch).upper(), "upstreamModel": ch} for ch in ids]
-        if case == "adaptive":
-            channels = [dict(channels[0], headerTimeoutMs=1000)]
         model = {"channels": channels, "contextWindow": 200000, "maxTokens": 256}
         (extension / "channels.json").write_text(json.dumps({"models": {case: model}}))
         (agent / "config.yml").write_text(json.dumps({"retry": {"enabled": False, "modelFallback": False}, "autoResume": False,
