@@ -500,116 +500,188 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
         ctx.ui.notify(formatStatus(model, channels), "info");
         return;
       }
-      const pick = async (title: string, entries: { label: string; description?: string }[]) => {
-        const selected = await ctx.ui.select(title, entries);
-        return selected === undefined ? -1 : entries.findIndex(entry => entry.label === selected);
-      };
       const reset = () => {
         for (const channel of pool()) disabled.delete(channel);
         const original = defaults.get(model);
         if (original) channels.models[model]!.channels = original;
         defaults.delete(model);
       };
-      const updateBalances = () => Promise.all(pool().map(c => state.balances.refresh(c)));
-      void updateBalances();
+      const override = process.env.OMP_CONTEXT_CAP;
+      let capped = override !== undefined ? override !== "0" : !existsSync(capFile) || readFileSync(capFile, "utf8").trim() !== "0";
+      const tabs = ["渠道", "设置", "会话用量"];
+      let tab = model ? 0 : 1;
+      const cursors = [0, 0, 0];
+      let query = "";
+      let notice = "";
+      let confirm = "";
+      const enabled = (c: ChannelConfig) => !disabled.has(c) && (state.allowExpensive || c.tier !== "expensive");
+      const visible = () => pool().filter(c => c.id.toLowerCase().includes(query.toLowerCase()));
+      const settings = [
+        { name: "高价渠道", value: () => state.allowExpensive ? "允许" : "禁止", hint: "本进程 · 允许后可能增加费用", change() {
+          state.allowExpensive = !state.allowExpensive;
+        }, warn: () => !state.allowExpensive },
+        { name: "上下文上限", value: () => capped ? "272K" : "跟随上游", hint: override !== undefined ? "OMP_CONTEXT_CAP 已锁定" : `下次启动生效 · 当前 ${ctx.model?.contextWindow ?? "—"} · 长上下文可能增加费用`, change() {
+          if (override !== undefined) return;
+          const tmp = `${capFile}.${process.pid}.tmp`;
+          try {
+            writeFileSync(tmp, capped ? "0" : "1", { mode: 0o600 });
+            renameSync(tmp, capFile);
+            capped = !capped;
+          } catch { notice = "上下文设置保存失败"; }
+        }, warn: () => override === undefined && capped },
+        { name: "低速降级", value: () => state.slowThreshold ? `${state.slowThreshold} TPS` : "关闭", hint: "本进程 · 低速渠道移至队尾 120 秒", change(dir: number) {
+          const values = [0, 10, 15, 25];
+          state.setSlowThreshold(values[(values.indexOf(state.slowThreshold) + dir + values.length) % values.length]!);
+        } },
+        { name: "余额预警", value: () => state.lowUsd === undefined ? "渠道默认" : `$${state.lowUsd}`, hint: "本进程 · 仅提醒，不停用", change(dir: number) {
+          const values = [undefined, 1, 2, 5, 10];
+          state.lowUsd = values[(values.indexOf(state.lowUsd) + dir + values.length) % values.length];
+        } },
+        { name: "恢复渠道", value: () => "执行", hint: "恢复当前模型的顺序和启用状态", change: reset },
+        { name: "重新发现", value: () => "执行", hint: "刷新模型目录并重置临时渠道调整", warn: () => true, change: reload },
+      ];
+      const usage = () => formatStatus(model, channels).split("\n");
+      const count = () => tab === 0 ? visible().length : tab === 1 ? settings.length : usage().length;
       try {
-        while (true) {
-          const rows = pool();
-          const health = state.snapshot(model, rows);
-          const usage = state.sessionUsage();
-          const enabled = (c: ChannelConfig) => !disabled.has(c) && (state.allowExpensive || c.tier !== "expensive");
-          const next = ["ready", "slow"].map(status => rows.find((c, j) => enabled(c) && health[j]!.state === status)).find(Boolean);
-          const entries = rows.map((c, j) => {
-            const h = health[j]!;
-            const status = disabled.has(c) ? "已停用" : !enabled(c) ? "成本拦截" : h.state === "balance" ? "余额不足" :
-              h.cooldown ? `冷却 ${Math.ceil(h.cooldown / 1000)}s` : h.state === "slow" ? "低速降级" : "就绪";
-            const b = state.balances.peek(c);
-            const amount = !b ? "余额未知" : b.value.kind === "usd" ? `$${b.value.usd.toFixed(2)}` : "不限额";
-            const u = usage.find(row => row.modelId === model && row.channelId === c.id);
-            return { label: `${j + 1}  ${c.id}  ${status}  ${c.tier === "expensive" ? "高价 · " : ""}${amount}${b?.stale ? " (过期)" : ""}`,
-              description: u ? `${u.inFlight ? "出流中 · " : ""}${u.commits} 次 · ${u.tokens} tokens · TTFT ${(u.lastTtftMs / 1000).toFixed(1)}s · TPS ${u.lastTps?.toFixed(1) ?? "—"}` : "未使用" };
-          });
-          const override = process.env.OMP_CONTEXT_CAP;
-          const capped = override !== undefined ? override !== "0" : !existsSync(capFile) || readFileSync(capFile, "utf8").trim() !== "0";
-          const currentWindow = ctx.model?.contextWindow;
-          const selection = await pick(`Router · ${model || "未使用路由"} · 下次 ${next?.id ?? "无可用渠道"}`, [
-            ...entries,
-            { label: "会话用量", description: "按渠道和模型查看明细" },
-            { label: `高价渠道  ${state.allowExpensive ? "允许" : "禁止"}`, description: "本进程 · 禁止后不自动升级" },
-            { label: `上下文上限  ${capped ? "272K" : "跟随上游"}`, description: `当前 ${currentWindow ?? "—"} · ${override === undefined ? "下次启动生效" : "环境变量覆盖"}` },
-            { label: `低速降级  ${state.slowThreshold ? `≤ ${state.slowThreshold} TPS` : "关闭"}`, description: "本进程 · 低速移至队尾 120 秒" },
-            { label: `余额预警  ${state.lowUsd === undefined ? "渠道默认" : `$${state.lowUsd}`}`, description: "仅提醒，不停用" },
-            { label: "更新余额", description: "使用 60 秒缓存，不重置渠道" },
-            { label: "恢复当前模型默认顺序与启用状态" },
-            { label: "重新发现模型", description: "重置所有临时渠道调整" },
-          ]);
-          if (selection < 0) return;
-          const channel = rows[selection];
-          if (channel) {
-            const actions = [disabled.has(channel) ? "启用" : "停用", "优先级上移", "优先级下移"];
-            if (state.isBalanceBlocked(channel.apiKeyEnv)) actions.unshift("充值后解除共享余额暂停");
-            const action = await ctx.ui.select(`渠道 · ${channel.id} · 当前模型`, actions);
-            if (!action) return;
-            if (action === "启用") disabled.delete(channel);
-            else if (action === "停用") {
-              if (rows.some(other => other !== channel && enabled(other))) disabled.add(channel);
-              else ctx.ui.notify("至少保留一个允许使用的渠道", "warning");
-            } else if (action === "充值后解除共享余额暂停") ctx.ui.notify(recoverBalance(channel), "info");
-            else {
-              const target = selection + (action === "优先级上移" ? -1 : 1);
-              if (rows[target]) {
-                if (!defaults.has(model)) defaults.set(model, rows.slice());
-                rows[selection] = rows[target]!;
-                rows[target] = channel;
-              }
+        await ctx.ui.custom<void>((ui, theme, _keys, done) => {
+          let closed = false;
+          let busy = false;
+          const refresh = () => { if (!closed) ui.requestRender(); };
+          const balances = () => Promise.all(pool().map(c => state.balances.refresh(c))).then(refresh, refresh);
+          void balances();
+          const unsubscribePanel = state.subscribe(refresh);
+          const key = (data: string) => {
+            const cursor = cursors[tab]!;
+            // Esc may arrive as a legacy byte, Kitty CSI-u or xterm modifyOtherKeys.
+            if (data === "\x1b" || data === "\x03" || /^\x1b\[(?:27(?:;1(?::[12])?)?u|27;1;27~)$/.test(data)) {
+              closed = true;
+              done();
+              return;
             }
-            continue;
-          }
-          switch (selection - rows.length) {
-            case 0: {
-              const lines = formatStatus(model, channels).split("\n");
-              if (!await ctx.ui.select("会话用量 · Esc 退出", lines)) return;
-              break;
+            if (busy) return;
+            notice = "";
+            if (data !== "\r") confirm = "";
+            if (data === "\t" || data === "\x1b[Z") { tab = (tab + (data === "\t" ? 1 : 2)) % tabs.length; return; }
+            if (data === "\x1b[A" || data === "\x1b[B") {
+              cursors[tab] = Math.max(0, Math.min(count() - 1, cursor + (data.endsWith("A") ? -1 : 1)));
+              return;
             }
-            case 1:
-              if (!state.allowExpensive && !await ctx.ui.confirm("允许高价渠道？", "低价渠道不可用或降级时可能增加费用。")) return;
-              state.allowExpensive = !state.allowExpensive;
-              break;
-            case 2: {
-              if (override !== undefined) {
-                ctx.ui.notify("请先 unset OMP_CONTEXT_CAP 并重新启动，当前由环境变量控制", "warning");
-                break;
-              }
-              if (capped && !await ctx.ui.confirm("解除 272K 上限？", "长上下文可能大幅增加费用。未声明窗口仍为 272K。")) return;
-              const tmp = `${capFile}.${process.pid}.tmp`;
-              try {
-                writeFileSync(tmp, capped ? "0" : "1", { mode: 0o600 });
-                renameSync(tmp, capFile);
-                ctx.ui.notify("已保存，重新启动 OMP 后生效", "info");
-              } catch { ctx.ui.notify("无法保存上下文设置，请检查目录权限", "error"); }
-              break;
+            if (tab === 1) {
+              if (!["\r", "\x1b[C", "\x1b[D", " "].includes(data)) return;
+              const setting = settings[cursor]!;
+              if (setting.value() === "执行" && data !== "\r") return;
+              if (setting.warn?.() && confirm !== setting.name) { confirm = setting.name; return; }
+              confirm = "";
+              if (setting.change === reload) {
+                busy = true;
+                notice = "正在刷新…";
+                void reload().then(msg => { notice = msg; }, () => { notice = "刷新失败，请检查配置和网络"; }).finally(() => {
+                  busy = false; cursors[0] = 0; refresh();
+                });
+              } else setting.change(data === "\x1b[D" ? -1 : 1);
+              return;
             }
-            case 3: {
-              const value = await ctx.ui.select("低速降级 · 新样本生效", ["关闭", "10 TPS", "15 TPS", "25 TPS"]);
-              if (!value) return;
-              state.setSlowThreshold(parseInt(value) || 0);
-              break;
+            if (tab !== 0) return;
+            if (data === "\x7f" || data === "\x15" || /^[\w.-]$/.test(data)) {
+              query = data === "\x15" ? "" : data === "\x7f" ? query.slice(0, -1) : query + data;
+              cursors[0] = 0;
+              return;
             }
-            case 4: {
-              const value = await ctx.ui.select("余额预警 · 美元", ["渠道默认", "1", "2", "5", "10"]);
-              if (!value) return;
-              state.lowUsd = value === "渠道默认" ? undefined : Number(value);
-              refreshStatus(ctx);
-              break;
+            if (data === "*") { void balances(); notice = "更新余额 · 60 秒缓存"; return; }
+            const channel = visible()[cursor];
+            if (!channel) return;
+            const rows = pool();
+            if (data === "\r" || data === " ") {
+              if (state.isBalanceBlocked(channel.apiKeyEnv)) notice = recoverBalance(channel);
+              else if (disabled.has(channel)) disabled.delete(channel);
+              else if (rows.some(other => other !== channel && enabled(other))) disabled.add(channel);
+              else notice = "至少保留一个允许使用的渠道";
+            } else if (data === "\x1b[C" || data === "\x1b[D") {
+              const index = rows.indexOf(channel);
+              const target = index + (data.endsWith("D") ? -1 : 1);
+              if (!rows[target]) return;
+              if (!defaults.has(model)) defaults.set(model, rows.slice());
+              rows[index] = rows[target]!;
+              rows[target] = channel;
+              cursors[0] = visible().indexOf(channel);
             }
-            case 5: await updateBalances(); break;
-            case 6: reset(); break;
-            case 7:
-              if (!await ctx.ui.confirm("重新发现模型？", "全部模型的临时顺序与停用项将重置。")) return;
-              try { ctx.ui.notify(await reload(), "info"); }
-              catch { ctx.ui.notify("刷新失败，请检查配置和网络", "error"); }
-          }
-        }
+          };
+          return {
+            dispose() { closed = true; unsubscribePanel(); },
+            handleInput(data: string) { key(data); refresh(); },
+            render(width: number) {
+              const rows = pool();
+              const health = state.snapshot(model, rows);
+              const next = ["ready", "slow"].map(s => rows.find((c,j) => enabled(c) && health[j]!.state === s)).find(Boolean);
+              const accent = (text: string) => theme.fg("accent", text);
+              const muted = (text: string) => theme.fg("muted", text);
+              const dim = (text: string) => theme.fg("dim", text);
+              const warning = (text: string) => theme.fg("warning", text);
+              const compact = width < 72;
+              const span = Math.max(1, Math.min(112, width - 4));
+              const rule = dim("─".repeat(span));
+              const title = tabs.map((name,j) => j === tab ? theme.bold(accent(name)) : muted(name)).join("    ");
+              const header = [
+                `  ${theme.bold("Router")}   ${title}${compact ? "" : dim("     Tab 切换")}`,
+                `  ${rule}`,
+                `  ${muted(model || "未使用路由")} · 下次 ${next ? accent(next.id) : warning("无可用渠道")}`,
+              ];
+              let hint = "";
+              const cursor = cursors[tab]!;
+              let lines: string[];
+              if (tab === 0) {
+                const stats = state.sessionUsage();
+                const filtered = visible();
+                const nameWidth = Math.min(compact ? 14 : 24, Math.max(12, ...rows.map(c => c.id.length)));
+                const wide = width >= 94;
+                header.push(`  ${accent("›")} ${query || dim("输入渠道名筛选")}   ${dim(`${filtered.length}/${rows.length}`)}`);
+                header.push(muted(`     ${"渠道".padEnd(nameWidth + 3)}状态        余额        费用${wide ? "      请求     Tokens     TTFT      TPS" : ""}`));
+                lines = filtered.map((channel,index) => {
+                  const j = rows.indexOf(channel);
+                  const h = health[j]!;
+                  const b = state.balances.peek(channel);
+                  const u = stats.find(row => row.modelId === model && row.channelId === channel.id);
+                  const status = disabled.has(channel) ? "已停用" : !enabled(channel) ? "成本拦截" : h.state === "balance" ? "余额不足" : h.cooldown ? `冷却 ${Math.ceil(h.cooldown / 1000)}s` : u?.inFlight ? "出流中" : h.state === "slow" ? "低速降级" : "就绪";
+                  const color = status === "就绪" ? (v: string) => theme.fg("success", v) : u?.inFlight ? accent : disabled.has(channel) ? dim : warning;
+                  const amount = !b ? "—" : b.value.kind === "usd" ? `$${b.value.usd.toFixed(2)}` : "不限额";
+                  const tier = channel.tier === "expensive" ? warning("高价") : muted("标准");
+                  const ttft = u ? `${(u.lastTtftMs / 1000).toFixed(1)}s` : "—";
+                  const tps = u?.lastTps?.toFixed(1) ?? "—";
+                  const metrics = wide ? muted(`      ${String(u?.commits ?? 0).padEnd(9)}${String(u?.tokens ?? 0).padEnd(11)}${ttft.padEnd(10)}${tps}`) : "";
+                  if (index === cursor) {
+                    const detail = u ? `${u.commits} 次 · ${u.tokens} tokens · TTFT ${ttft} · TPS ${tps}` : "本会话未使用";
+                    hint = `${channel.id} · ${compact ? "" : `${channel.api ?? channel.protocol} · ${channel.upstreamModel} · `}${b?.stale ? "余额缓存已过期" : !b ? "余额未知" : detail}`;
+                  }
+                  const id = channel.id.length > nameWidth ? channel.id.slice(0, nameWidth - 1) + "…" : channel.id.padEnd(nameWidth);
+                  const pad = (v: string, n: number) => v.padEnd(n - (v.match(/[一-龥]/g)?.length ?? 0));
+                  return `${dim(String(j+1).padEnd(3))}${index === cursor ? theme.bold(id) : id}  ${color(pad(status,12))}${b?.stale ? warning(pad(amount,12)) : pad(amount,12)}${tier}${metrics}`;
+                });
+                if (!lines.length) hint = model ? "无匹配渠道 · Ctrl+U 清空" : "请先在 /model 选择 router 模型";
+              } else if (tab === 1) {
+                lines = settings.map((setting,j) => {
+                  const value = setting.value();
+                  const action = value === "执行";
+                  const label = setting.name + " ".repeat(Math.max(2, 18 - setting.name.length * 2));
+                  const control = action ? "打开 ›" : `${j === cursor ? "‹ " : "  "}${value}${j === cursor ? " ›" : ""}`;
+                  return `${label}${action ? muted(control) : accent(control)}`;
+                });
+                hint = settings[cursor]!.hint;
+              } else lines = usage().map(line => /^(本会话|当前模型)/.test(line) ? theme.bold(accent(line)) : line);
+              const limit = Math.max(2, Math.min(12, ui.size().rows - header.length - 7));
+              const start = Math.max(0, Math.min(cursor - Math.floor(limit / 2), lines.length - limit));
+              const body = lines.slice(start,start + limit).map((line,j) => {
+                if (j + start !== cursor) return `     ${line}`;
+                const row = `${accent("▸")}  ${line}`;
+                const plain = row.replace(/\x1b\[[0-9;]*m/g, "");
+                const cells = plain.length + (plain.match(/[一-龥]/g)?.length ?? 0);
+                return `  ${theme.bg("selectedBg", row + " ".repeat(Math.max(0, span - cells)))}`;
+              });
+              const keys = tab === 0 ? "Enter 启停/解锁   ←→ 调序   * 余额" : tab === 1 ? "←→ 修改   Enter 应用" : "↑↓ 滚动";
+              return [...header, ...body, `  ${rule}`, `  ${notice ? accent(notice) : muted(hint)}`,
+                `  ${confirm ? warning(`确认${confirm}？ Enter 确认 · Esc 退出`) : dim(`Esc 退出   ${compact ? "Tab 切换   " : ""}${keys}`)}`];
+            },
+          };
+        });
       } finally { refreshStatus(ctx); }
     },
   });

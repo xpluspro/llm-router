@@ -201,15 +201,15 @@ class TUI:
 def balance(ui, relay):
     relay.plan.extend([Reply("primary", "balance"), Reply("backup", "ok", "B1-FALLBACK"),
                        Reply("backup", "ok", "B2-STILL-BACKUP")])
-    ui.panel(r"已停用", [("Enter", "渠道 · primary"), ("Enter", "已停用")])
-    ui.panel(r"1\s+primary\s+就绪", [("Enter", "渠道 · primary"), ("Enter", "下次 primary")])
-    ui.panel(r"2\s+primary", [("Enter", "渠道 · primary"), ("Down Down Enter", "下次 alias")])
-    ui.panel(r"1\s+primary", [("Down Enter", "渠道 · primary"), ("Down Enter", "下次 primary")])
+    ui.panel(r"已停用", [("Enter", "已停用")])
+    ui.panel(r"1\s+primary\s+就绪", [("Enter", "下次 primary")])
+    ui.panel(r"2\s+primary", [("Right", "下次 alias")])
+    ui.panel(r"1\s+primary", [("Down Left", "下次 primary")])
     ui.turn("First request", "B1-FALLBACK")
     ui.until(lambda s: any("backup $7.84 1次/" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
-    ui.panel(r"(?s)本会话实际使用.*?backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足", [("Down Down Down Enter", "会话用量 · Esc")])
+    ui.panel(r"(?s)本会话实际使用.*?backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足", [("Tab", "低速降级"), ("Tab", "本会话实际使用")])
     ui.turn("Try again", "B2-STILL-BACKUP")
-    ui.panel(r"1\s+primary\s+就绪", [("Enter", "充值后解除共享余额暂停"), ("Enter", "下次 primary")])
+    ui.panel(r"1\s+primary\s+就绪", [("Enter", "下次 primary")])
     relay.plan.append(Reply("primary", "ok", "B3-RECOVERED"))
     ui.turn("Try after top up", "B3-RECOVERED")
 
