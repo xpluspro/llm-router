@@ -32,6 +32,8 @@ export interface SessionUsage extends Pick<ChannelConfig, "apiKeyEnv" | "baseUrl
 }
 
 export class RouterState {
+  idleMs = 180_000;
+  resumeLimit = 3;
   allowExpensive = true;
   lowUsd?: number;
   slowThreshold = SLOW_TPS_THRESHOLD;

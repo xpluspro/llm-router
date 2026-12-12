@@ -87,6 +87,8 @@ Balances are **remaining credit**, not the cost of the turn. On first output and
 
 Open `/router` to choose a channel, view usage or adjust process-wide expensive fallback, throughput and balance warnings. Tab switches channels, settings and usage. Usage is read-only: request shares include retries and subagents across models; +? marks missing token counts. Up/down pages through overflow. In Channels, type to filter, Enter toggles or recovers, and left/right changes priority. Esc exits. The 272K preference applies at the next agent-setup launch unless OMP_CONTEXT_CAP is set.
 
+Press uppercase `R` in Channels to refresh balances across all accounts, bypassing the cache (5-second cooldown). Lowercase `r` still filters. In Settings choose a stream idle deadline (off, 60, 180 or 300 seconds; default 180) and a consecutive continuation limit (off, 1, 3 or 5; default 3). Both persist next to channels.json. The idle deadline is separate from first output and network retry limits. Esc never schedules a continuation.
+
 ## Focused local checks
 
 From `smart-provider/`, run:

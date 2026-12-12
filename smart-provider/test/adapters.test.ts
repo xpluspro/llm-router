@@ -193,6 +193,39 @@ test("one attempt does not resend an empty chat turn or a transient Responses fa
   }
 });
 
+test("aborting a live attempt reaches the fetch body after response headers", async () => {
+  const apiKeyEnv = "SMART_PROVIDER_STREAM_FIXTURE";
+  const original = process.env[apiKeyEnv];
+  process.env[apiKeyEnv] = "fixture";
+  const attempt = new AbortController();
+  let body: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let requestSignal: AbortSignal | null | undefined;
+  try {
+    const stream = openAttempt(channel({ apiKeyEnv }), model, context, {
+      signal: attempt.signal,
+      fetch: async (_input, init) => {
+        requestSignal = init?.signal;
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            body = controller;
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'));
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      },
+    }, onHeaders);
+    for await (const event of stream) {
+      if (event.type !== "text_delta") continue;
+      assert.equal(requestSignal?.aborted, false);
+      attempt.abort(new Error("ETIMEDOUT"));
+      break;
+    }
+    assert.equal(requestSignal?.aborted, true);
+  } finally {
+    body?.error(new Error("fixture closed"));
+    if (original === undefined) delete process.env[apiKeyEnv];
+    else process.env[apiKeyEnv] = original;
+  }
+});
 test("fetch failures retain their origin across SDK wrappers without exposing credentials", async () => {
   const apiKeyEnv = "SMART_PROVIDER_TRANSPORT_FIXTURE";
   const original = process.env[apiKeyEnv];

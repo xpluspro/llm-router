@@ -103,3 +103,89 @@ test("HTTP, JSON, and transport failures never block routing; turn refresh retai
     delete process.env[source.apiKeyEnv];
   }
 });
+
+const channel = { ...source, id: "relay", protocol: "openai" as const, upstreamModel: "m" };
+
+test("refreshAll skips unusable channels and counts each origin and key variable once across concurrent batches", async () => {
+  const other = { ...channel, apiKeyEnv: "ROUTER_TEST_OTHER_QUOTA" };
+  const blank = { ...channel, apiKeyEnv: "ROUTER_TEST_BLANK_QUOTA" };
+  const calls: string[] = [];
+  const cache = new BalanceCache({ fetch: async url => {
+    calls.push(String(url));
+    if (String(url).startsWith("https://other.example/")) return new Response(null, { status: 503 });
+    return Response.json({ data: { total_available: 0 } });
+  } });
+  process.env[channel.apiKeyEnv] = process.env[other.apiKeyEnv] = "test-only";
+  process.env[blank.apiKeyEnv] = "  ";
+  try {
+    const unsupported = [blank, { ...channel, baseUrl: "not a URL" }, { ...channel, baseUrl: "ftp://relay.example" }];
+    assert.deepEqual(await cache.refreshAll(unsupported), { success: 0, failed: 0, cooldown: false });
+    const channels = [
+      ...unsupported, channel, other,
+      { ...channel, id: "alias", upstreamModel: "another", baseUrl: "https://RELAY.example:8080/v2" },
+      { ...channel, baseUrl: "https://other.example/v1" },
+    ] as const;
+    const first = cache.refreshAll(channels);
+    const second = cache.refreshAll(channels);
+    const expected = { success: 2, failed: 1, cooldown: false };
+    assert.deepEqual(await first, expected);
+    assert.deepEqual(await second, expected);
+    assert.deepEqual(calls, [
+      "https://relay.example:8080/api/usage/token", "https://relay.example:8080/api/usage/token",
+      "https://other.example/api/usage/token",
+    ]);
+    assert.deepEqual(cache.peek(other), { value: { kind: "usd", usd: 0 }, stale: false });
+  } finally {
+    delete process.env[channel.apiKeyEnv];
+    delete process.env[other.apiKeyEnv];
+    delete process.env[blank.apiKeyEnv];
+  }
+});
+
+test("refreshAll bypasses a fresh TTL, marks failed balances stale and cools only manual requests for five seconds", async () => {
+  let now = 0;
+  let calls = 0;
+  const cache = new BalanceCache({ now: () => now, fetch: async () => {
+    if (++calls === 2) throw new Error("offline");
+    return Response.json({ data: { total_available: calls * 500_000 } });
+  } });
+  process.env[channel.apiKeyEnv] = "test-only";
+  try {
+    await cache.refresh(channel);
+    const manual = cache.refreshAll([channel]);
+    let updates = 0;
+    const automatic = cache.refresh(channel, () => { updates++; });
+    assert.deepEqual(await manual, { success: 0, failed: 1, cooldown: false });
+    assert.deepEqual(await automatic, { kind: "usd", usd: 1 });
+    assert.equal(updates, 1);
+    assert.deepEqual(cache.peek(channel), { value: { kind: "usd", usd: 1 }, stale: true });
+    assert.deepEqual(await cache.refresh(channel), { kind: "usd", usd: 3 });
+    now = 4_999;
+    assert.deepEqual(await cache.refreshAll([channel]), { success: 0, failed: 0, cooldown: true });
+    assert.equal(calls, 3);
+    now = 5_000;
+    assert.deepEqual(await cache.refreshAll([channel]), { success: 1, failed: 0, cooldown: false });
+    assert.deepEqual(await cache.refresh(channel), { kind: "usd", usd: 4 });
+    assert.equal(cache.peek(channel)?.stale, false);
+    assert.equal(calls, 4);
+  } finally { delete process.env[channel.apiKeyEnv]; }
+});
+
+test("refreshAll joins a pending automatic lookup and counts its failure even with a cached fallback", async () => {
+  let now = 0;
+  let calls = 0;
+  const cache = new BalanceCache({ now: () => now, fetch: async () => {
+    if (++calls === 1) return Response.json({ data: { unlimited_quota: true } });
+    return new Response("not JSON");
+  } });
+  process.env[channel.apiKeyEnv] = "test-only";
+  try {
+    await cache.refresh(channel);
+    now = 60_000;
+    const automatic = cache.refresh(channel);
+    assert.deepEqual(await cache.refreshAll([channel]), { success: 0, failed: 1, cooldown: false });
+    assert.deepEqual(await automatic, { kind: "unlimited" });
+    assert.deepEqual(cache.peek(channel), { value: { kind: "unlimited" }, stale: true });
+    assert.equal(calls, 2);
+  } finally { delete process.env[channel.apiKeyEnv]; }
+});

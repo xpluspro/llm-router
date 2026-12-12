@@ -33,17 +33,19 @@ function errorMessage(model: Model, error: unknown, aborted = false, partial?: A
   };
 }
 
+function usefulDelta(event: AssistantMessageEvent): boolean {
+  return (event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") &&
+    event.delta.length > 0;
+}
+
 function meaningful(event: AssistantMessageEvent): boolean {
   switch (event.type) {
-    case "text_delta":
-    case "thinking_delta":
-    case "toolcall_delta": return event.delta.length > 0;
     case "text_end":
     case "thinking_end": return event.content.length > 0;
     case "toolcall_start":
     case "toolcall_end":
     case "image_end": return true;
-    default: return false;
+    default: return usefulDelta(event);
   }
 }
 
@@ -69,9 +71,9 @@ function attemptFault(
   headers: Record<string, string | null> | undefined,
   status: number | undefined,
   now: number,
-  timedOut: boolean,
+  timeout: Error | undefined,
 ): AttemptFault {
-  if (timedOut) return { label: "等待首个输出超时", failure: { kind: "other" }, cool: true };
+  if (timeout) return { label: timeout.message, failure: { kind: "other" }, cool: true };
   if (isPreResponseTransportFailure(error)) {
     const code = transportCode(error);
     return { label: `连接失败（未收到 HTTP 响应）${code ? ` ${code}` : ""}`, failure: { kind: "other" }, cool: false };
@@ -168,12 +170,26 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         const onAbort = () => controller.abort(options.signal?.reason ?? new Error("Request aborted"));
         options.signal?.addEventListener("abort", onAbort, { once: true });
 
-        let timedOut = false;
-        const timer = setTimer(() => {
+        // Keep the first-content/recovery cap even when the idle limit is off.
+        const idleMs = state.idleMs;
+        const firstMs = deadline ? Math.min(FIRST_CONTENT_TIMEOUT_MS, deadline - now()) : FIRST_CONTENT_TIMEOUT_MS;
+        let idleUntil = 0;
+        let timeout: Error | undefined;
+        const expire = () => {
           if (controller.signal.aborted) return;
-          timedOut = true;
-          controller.abort(new Error("等待首个输出超时"));
-        }, deadline ? Math.min(FIRST_CONTENT_TIMEOUT_MS, deadline - now()) : FIRST_CONTENT_TIMEOUT_MS);
+          // Progress only moves the deadline forward. Re-arm for the remaining
+          // gap here instead of allocating a new timer for every token.
+          if (idleUntil) {
+            const remaining = idleUntil - now();
+            if (remaining > 0) {
+              timer = setTimer(expire, remaining);
+              return;
+            }
+          }
+          timeout = new Error(idleUntil ? "ETIMEDOUT: 上游输出空闲超时" : "ETIMEDOUT: 等待首个输出超时");
+          controller.abort(timeout);
+        };
+        let timer = setTimer(expire, idleMs > 0 ? Math.min(firstMs, idleMs) : firstMs);
 
         let request: SessionUsage | undefined;
         let committed: SessionUsage | undefined;
@@ -186,8 +202,8 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         let responseStatus: number | undefined;
 
         const recordFault = (error: unknown) => {
-          const fault = attemptFault(error, responseHeaders, responseStatus, now(), timedOut);
-          if (!committed && !timedOut && !responseHeaders && responseStatus === undefined &&
+          const fault = attemptFault(error, responseHeaders, responseStatus, now(), timeout);
+          if (!committed && !timeout && !responseHeaders && responseStatus === undefined &&
               channel.tier !== "expensive" && isPreResponseTransportFailure(error) &&
               (failedToConnect(error) || transportCode(error))) reconnect.add(channel);
           (attempts ??= new Map()).set(channel.id, fault.label);
@@ -205,6 +221,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 
           while (true) {
             const next = await Promise.race([iterator.next(), stopped]);
+            controller.signal.throwIfAborted();
             if (next.done) throw new Error(`Channel '${channel.id}' ended without a terminal event`);
             const event = next.value;
             if (event.type === "error") {
@@ -229,7 +246,6 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
             if (event.type === "done") {
               finalUsage = event.message.usage;
               if (!committed) throw new Error(`Channel '${channel.id}' returned no content`);
-              clearTimer(timer);
               const finishedAt = now();
               state.recordSuccess(
                 model.id,
@@ -247,11 +263,14 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
             partial = event.partial;
             if (!committed && meaningful(event)) {
               firstContentAt = now();
-              clearTimer(timer);
+              if (idleMs > 0) idleUntil = firstContentAt + idleMs;
+              else clearTimer(timer);
               committed = state.recordCommit(model.id, channel, firstContentAt - attemptStartedAt, firstContentAt, request);
               onCommit?.(channel.id);
               for (const pending of buffered) output.push(pending);
               buffered.length = 0;
+            } else if (idleUntil && usefulDelta(event)) {
+              idleUntil = now() + idleMs;
             }
             if (committed) output.push(event);
             else buffered.push(event);
@@ -265,7 +284,9 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           }
           recordFault(error);
           if (committed) {
-            const message = errorMessage(model, error, false, partial);
+            const message = errorMessage(model, timeout ?? error, false, partial);
+            // A stream stall is not an HTTP rejection; allow agent_end to resume.
+            if (timeout) delete message.errorStatus;
             output.push({ type: "error", reason: "error", error: message });
             output.end(message);
             return;

@@ -202,6 +202,10 @@ def balance(ui, relay):
     relay.plan.extend([Reply("primary", "balance"), Reply("backup", "ok", "B1-FALLBACK"),
                        Reply("backup", "ok", "B2-STILL-BACKUP")])
     ui.panel(r"1\s+primary\s+就绪", [("BTab", "本会话暂无路由请求"), ("Enter Right Space Down Tab", "下次 primary")])
+    ui.panel(r"余额刷新冷却中", [("R", "余额更新完成 · 成功 2 · 失败 0"), ("R", "余额刷新冷却中")])
+    ui.panel(r"自动续跑\s+‹ 关闭", [("Tab Down Down Down Down Left", "60 秒"), ("Down Left Left", "关闭")])
+    prefs = ui.tmp / "agent/extensions/smart-provider/.router-preferences.json"
+    assert json.loads(prefs.read_text()) == {"idleMs": 60000, "resumeLimit": 0}
     ui.panel(r"已停用", [("Enter", "已停用")])
     ui.panel(r"1\s+primary\s+就绪", [("Enter", "下次 primary")])
     ui.panel(r"2\s+primary", [("Right", "下次 alias")])

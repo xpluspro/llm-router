@@ -160,6 +160,7 @@ export function openAttempt(
   const model = channelModel(channel, virtualModel);
   const transport = options.fetch ?? fetch;
   const stop = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
   let sent = false;
   let headersSeen = false;
   let rejectedStatus: number | undefined;
@@ -176,7 +177,10 @@ export function openAttempt(
   const streamOptions = {
     ...options,
     apiKey,
-    signal: options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal,
+    signal,
+    // The router times useful output, not protocol frames or keepalives.
+    streamFirstEventTimeoutMs: 0,
+    streamIdleTimeoutMs: 0,
     // A WebSocket handshake bypasses fetch and doesn't expose HTTP rejection headers.
     preferWebsockets: false,
     // Let the router decide whether an empty completion warrants switching channels.
@@ -186,12 +190,19 @@ export function openAttempt(
       // onProviderRetry. Never put a second copy of this attempt on the wire.
       if (sent && !rejection) rejectAttempt("other", rejectedStatus);
       if (rejection) throw rejection;
+      signal.throwIfAborted();
       sent = true;
       onRequest?.();
       let response: Response;
       try {
-        // Bun: avoid reusing an idle proxy socket for a non-idempotent generation POST.
-        response = await transport(input, { ...init, keepalive: false });
+        // Keep the attempt connected to the body even if the SDK detaches its
+        // own request controller after headers. Preserve SDK cancellation too.
+        const sdkSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        response = await transport(input, {
+          ...init,
+          signal: sdkSignal && sdkSignal !== signal ? AbortSignal.any([signal, sdkSignal]) : signal,
+          keepalive: false, // Don't reuse an idle proxy socket for a generation POST in Bun.
+        });
       } catch (error) {
         if (options.signal?.aborted) throw error;
         const status = httpErrorStatus(error);

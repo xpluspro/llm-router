@@ -230,11 +230,13 @@ for (const committed of [false, true]) {
       waiting.resolve();
       await release.promise;
     });
+    h.state.idleMs = 10;
     const caller = new AbortController();
     const stream = h.request([primary, backup], { signal: caller.signal });
     await waiting.promise;
-    assert.equal(h.clock.timers.size, committed ? 0 : 1);
+    h.clock.advance(9);
     caller.abort(new Error("user stopped"));
+    h.clock.advance(1);
     const events = await collect(stream);
     assert.deepEqual(events.map(event => event.type), committed ? ["start", "text_delta", "error"] : ["error"]);
     const result = await stream.result();
@@ -295,7 +297,78 @@ test("a sole channel with no headers times out once at 120s without a doubled re
   release.resolve();
 });
 
-test("first content cancels the timer so long generation is not interrupted", async () => {
+test("a short idle limit before commit aborts the stalled request and silently switches channels", async () => {
+  const release = Promise.withResolvers<void>();
+  const h = harness(async function* (attempt) {
+    if (attempt.channel === backup) return yield* successful(attempt);
+    h.clock.advance(9);
+    attempt.headers({}, 200);
+    const partial = message(primary.id, "", 0);
+    yield { type: "start", partial };
+    yield { type: "thinking_delta", contentIndex: 0, delta: "", partial };
+    await release.promise;
+  });
+  h.state.idleMs = 10;
+  const stream = h.request();
+  await tick();
+  const upstream = h.calls[0]!.options.signal!;
+  assert.equal(upstream.aborted, false);
+  h.clock.advance(1);
+  assert.equal(upstream.aborted, true);
+  await expectBackup(stream);
+  assert.deepEqual(h.commits, ["backup"]);
+  assert.equal(h.cooldown(), 60_000);
+  assert.equal(h.clock.timers.size, 0);
+  release.resolve();
+});
+
+test("thinking, text and tool arguments extend the idle deadline, but empty frames cannot prevent a terminal stall", async () => {
+  const release = Promise.withResolvers<void>();
+  const partial = message(primary.id, "answer");
+  const h = harness(async function* (attempt) {
+    attempt.headers({}, 200);
+    h.clock.advance(9);
+    yield { type: "thinking_delta", contentIndex: 0, delta: "start", partial };
+    h.clock.advance(9);
+    yield { type: "thinking_delta", contentIndex: 0, delta: "more", partial };
+    h.clock.advance(9);
+    yield { type: "text_delta", contentIndex: 1, delta: "answer", partial };
+    h.clock.advance(9);
+    yield { type: "toolcall_delta", contentIndex: 2, delta: '{"x":', partial };
+    h.clock.advance(9);
+    yield { type: "toolcall_start", contentIndex: 3, partial };
+    yield { type: "toolcall_delta", contentIndex: 3, delta: "", partial };
+    yield { type: "text_delta", contentIndex: 1, delta: "", partial };
+    yield { type: "thinking_delta", contentIndex: 0, delta: "", partial };
+    await release.promise;
+  });
+  h.state.idleMs = 10;
+  const caller = new AbortController();
+  const stream = h.request([primary, backup], { signal: caller.signal });
+  await tick();
+  const upstream = h.calls[0]!.options.signal!;
+  assert.equal(upstream.aborted, false);
+  h.clock.advance(1);
+  assert.equal(upstream.aborted, true);
+  const events = await collect(stream);
+  const terminal = events.at(-1);
+  assert.ok(terminal?.type === "error");
+  assert.equal(terminal.reason, "error");
+  const result = await stream.result();
+  assert.equal(result.stopReason, "error");
+  assert.match(result.errorMessage!, /ETIMEDOUT/);
+  assert.equal(result.errorStatus, undefined);
+  assert.deepEqual(result.content, partial.content);
+  assert.equal(caller.signal.aborted, false);
+  assert.deepEqual(h.attempted(), ["primary"]);
+  assert.deepEqual(h.commits, ["primary"]);
+  assert.equal(h.cooldown(), 60_000);
+  assert.equal(h.state.sessionUsage()[0]!.inFlight, 0);
+  assert.equal(h.clock.timers.size, 0);
+  release.resolve();
+});
+
+test("zero idle limit leaves no deadline after first content", async () => {
   const waiting = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const h = harness(async function* () {
@@ -305,10 +378,11 @@ test("first content cancels the timer so long generation is not interrupted", as
     await release.promise;
     yield { type: "done", reason: "stop", message: result };
   });
+  h.state.idleMs = 0;
   const stream = h.request();
   await waiting.promise;
   assert.equal(h.clock.timers.size, 0);
-  h.clock.advance(130_000);
+  h.clock.advance(600_000);
   assert.equal(h.calls[0]!.options.signal!.aborted, false);
   release.resolve();
   assert.equal((await stream.result()).stopReason, "stop");

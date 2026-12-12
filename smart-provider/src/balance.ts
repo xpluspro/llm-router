@@ -23,10 +23,14 @@ export function parseBalance(payload: unknown): Balance | undefined {
 }
 
 interface Entry {
+  origin: string;
   value?: Balance;
   expiresAt: number;
   pending?: Promise<Balance | undefined>;
+  onUpdate?: () => void;
 }
+
+type RefreshSummary = { success: number; failed: number; cooldown: boolean };
 
 interface BalanceOptions {
   now?: () => number;
@@ -67,38 +71,73 @@ async function query(origin: string, source: Source, transport: typeof fetch): P
 export class BalanceCache {
   private readonly entries = new Map<string, Entry>();
   private readonly now: () => number;
+  private manualRefresh?: Promise<RefreshSummary>;
+  private nextManualAt = -Infinity;
 
   constructor(private readonly options: BalanceOptions = {}) {
     this.now = options.now ?? Date.now;
   }
 
+  private entryFor(source: Source, create: boolean): Entry | undefined {
+    const url = URL.parse(source.baseUrl);
+    if (!url || !["https:", "http:"].includes(url.protocol)) return;
+    const key = `${url.origin}\0${source.apiKeyEnv}`;
+    let entry = this.entries.get(key);
+    if (!entry && create) {
+      entry = { origin: url.origin, expiresAt: -Infinity };
+      this.entries.set(key, entry);
+    }
+    return entry;
+  }
+
   peek(source: Source) {
-    const entry = this.entries.get(`${URL.parse(source.baseUrl)?.origin}\0${source.apiKeyEnv}`);
+    const entry = this.entryFor(source, false);
     if (entry?.value) return { value: entry.value, stale: entry.expiresAt <= this.now() };
   }
 
   refresh(source: Source, onUpdate?: () => void): Promise<Balance | undefined> {
-    const url = URL.parse(source.baseUrl);
-    if (!url || !["https:", "http:"].includes(url.protocol)) return Promise.resolve(undefined);
-    const key = `${url.origin}\0${source.apiKeyEnv}`;
-    let entry = this.entries.get(key);
-    if (!entry) {
-      entry = { expiresAt: -Infinity };
-      this.entries.set(key, entry);
+    const entry = this.entryFor(source, true);
+    if (!entry) return Promise.resolve(undefined);
+    if (!entry.pending && entry.expiresAt > this.now()) return Promise.resolve(entry.value);
+    entry.onUpdate ??= onUpdate;
+    return this.request(entry, source).then(value => value ?? entry.value);
+  }
+
+  refreshAll(channels: readonly ChannelConfig[]): Promise<RefreshSummary> {
+    if (this.manualRefresh) return this.manualRefresh;
+    const now = this.now();
+    if (now < this.nextManualAt) return Promise.resolve({ success: 0, failed: 0, cooldown: true });
+
+    // Each account shares one pending request, even across models and automatic refreshes.
+    const requests = new Set<Promise<Balance | undefined>>();
+    for (const channel of channels) {
+      if (!process.env[channel.apiKeyEnv]?.trim()) continue;
+      const entry = this.entryFor(channel, true);
+      if (entry) requests.add(this.request(entry, channel));
     }
+    if (!requests.size) return Promise.resolve({ success: 0, failed: 0, cooldown: false });
+    this.nextManualAt = now + 5_000;
+    this.manualRefresh = Promise.all(requests).then(results => {
+      let success = 0;
+      for (const value of results) if (value) success++;
+      return { success, failed: results.length - success, cooldown: false };
+    }).finally(() => { this.manualRefresh = undefined; });
+    return this.manualRefresh;
+  }
+
+  // Return only the lookup result: a stale fallback must not count as a success.
+  private request(entry: Entry, source: Source): Promise<Balance | undefined> {
     if (entry.pending) return entry.pending;
-    if (entry.expiresAt > this.now()) return Promise.resolve(entry.value);
-    entry.pending = query(url.origin, source, this.options.fetch ?? fetch)
+    entry.pending = query(entry.origin, source, this.options.fetch ?? fetch)
       .catch(() => undefined)
       .then(value => {
         entry.pending = undefined;
-        if (value) {
-          entry.value = value;
-          entry.expiresAt = this.now() + (this.options.ttlMs ?? 60_000);
-        }
-        // On failure keep the old expiry, so the next turn can retry.
+        if (value) entry.value = value;
+        entry.expiresAt = value ? this.now() + (this.options.ttlMs ?? 60_000) : -Infinity;
+        const onUpdate = entry.onUpdate;
+        entry.onUpdate = undefined;
         onUpdate?.();
-        return entry.value;
+        return value;
       });
     return entry.pending;
   }

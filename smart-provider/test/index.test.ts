@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getState } from "../src/state.js";
 import smartProviderExtension, { parseChannelsConfig } from "../src/index.js";
 
 const valid: {
@@ -163,4 +164,14 @@ test("interrupted router turns continue once, respecting cancellation, pending i
   assert.match(sent[0]!, /^continue/);
   for (let n = 0; n < 3; n++) await end({messages: [{...cut, stopReason: "length"}]}, ctx);
   assert.equal(sent.length, 3);
+  const state = getState();
+  const timeout = () => end({ messages: [{ ...cut, errorMessage: "ETIMEDOUT" }] }, ctx);
+  try {
+    for (const limit of [0, 1, 5]) {
+      state.resumeLimit = limit;
+      const before = sent.length;
+      for (let i = 0; i <= limit; i++) await timeout();
+      assert.equal(sent.length - before, limit);
+    }
+  } finally { state.resumeLimit = 3; }
 });

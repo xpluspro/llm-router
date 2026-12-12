@@ -384,6 +384,15 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   };
 
   const state = getState();
+  const preferences = resolve(dirname(configPath), ".router-preferences.json");
+  const choices = { idleMs: [0, 60_000, 180_000, 300_000], resumeLimit: [0, 1, 3, 5] };
+  if (existsSync(preferences)) {
+    try {
+      const saved = JSON.parse(readFileSync(preferences, "utf8"));
+      if (choices.idleMs.includes(saved.idleMs)) state.idleMs = saved.idleMs;
+      if (choices.resumeLimit.includes(saved.resumeLimit)) state.resumeLimit = saved.resumeLimit;
+    } catch { /* A damaged preference file must not prevent registration. */ }
+  }
   let current: ExtensionContext | undefined;
   const routedStream = createRoutedStream({
     waiting(attempt, delay) {
@@ -467,13 +476,13 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
     const interrupted = last.stopReason === "length" || (last.stopReason === "error" &&
       !last.errorStatus && !last.errorMessage?.startsWith("无可用渠道") &&
       /ECONNRESET|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|socket (?:connection|closed)|connection (?:reset|closed|aborted)|client gone|premature close|unexpected (?:end|eof)|ended without a terminal event|stream (?:closed|ended|interrupted|disconnected)|network error|AbortError/i.test(last.errorMessage ?? ""));
-    if (!interrupted) {
+    if (!interrupted || !state.resumeLimit) {
       resetResume();
       return;
     }
     lastInterrupted = last;
-    if (resumed >= 3) {
-      ctx.ui.notify("连续 3 次自动续跑仍中断，已停止，请检查网络或输出限制", "warning");
+    if (resumed >= state.resumeLimit) {
+      ctx.ui.notify(`连续 ${state.resumeLimit} 次自动续跑仍中断，已停止，请检查网络或输出限制`, "warning");
       resetResume();
       return;
     }
@@ -526,6 +535,18 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
       let confirm = "";
       const enabled = (c: ChannelConfig) => !disabled.has(c) && (state.allowExpensive || c.tier !== "expensive");
       const visible = () => pool().filter(c => c.id.toLowerCase().includes(query.toLowerCase()));
+      const cycle = (key: keyof typeof choices, dir: number) => {
+        const values = choices[key];
+        const next = values[(values.indexOf(state[key]) + dir + values.length) % values.length]!;
+        const tmp = `${preferences}.${process.pid}.tmp`;
+        try {
+          const saved = { idleMs: state.idleMs, resumeLimit: state.resumeLimit, [key]: next };
+          writeFileSync(tmp, JSON.stringify(saved), { mode: 0o600 });
+          renameSync(tmp, preferences);
+          state[key] = next;
+          if (key === "resumeLimit") resetResume();
+        } catch { notice = "设置保存失败，保留原值"; }
+      };
       const settings = [
         { name: "高价渠道", value: () => state.allowExpensive ? "允许" : "禁止", hint: "本进程 · 允许后可能增加费用", change() {
           state.allowExpensive = !state.allowExpensive;
@@ -547,6 +568,10 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
           const values = [undefined, 1, 2, 5, 10];
           state.lowUsd = values[(values.indexOf(state.lowUsd) + dir + values.length) % values.length];
         } },
+        { name: "流式空闲超时", value: () => state.idleMs ? `${state.idleMs / 1000} 秒` : "关闭",
+          hint: "自动保存 · 仅计出流停顿，不含工具执行时间", change: (dir: number) => cycle("idleMs", dir) },
+        { name: "自动续跑", value: () => state.resumeLimit ? `${state.resumeLimit} 次` : "关闭",
+          hint: "自动保存 · 中断后连续续跑上限，Esc 取消不续跑", change: (dir: number) => cycle("resumeLimit", dir) },
         { name: "恢复渠道", value: () => "执行", hint: "恢复当前模型的顺序和启用状态", change: reset },
         { name: "重新发现", value: () => "执行", hint: "刷新模型目录并重置临时渠道调整", warn: () => true, change: reload },
       ];
@@ -597,12 +622,25 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
               return;
             }
             if (tab !== 0) return;
+            if (data === "R" || data === "*") {
+              notice = "正在刷新全部余额…";
+              busy = true;
+              const all = Object.values(channels.models).flatMap(model => model.channels);
+              for (const provider of channels.providers ?? []) all.push({ ...provider, upstreamModel: "" });
+              void state.balances.refreshAll(all).then(({ success, failed, cooldown }) => {
+                notice = cooldown ? "余额刷新冷却中 · 间隔 5 秒" : `余额更新完成 · 成功 ${success} · 失败 ${failed}`;
+              }, () => { notice = "余额更新失败"; }).finally(() => {
+                busy = false;
+                if (current) refreshStatus(current);
+                refresh();
+              });
+              return;
+            }
             if (data === "\x7f" || data === "\x15" || /^[\w.-]$/.test(data)) {
               query = data === "\x15" ? "" : data === "\x7f" ? query.slice(0, -1) : query + data;
               cursors[0] = 0;
               return;
             }
-            if (data === "*") { void balances(); notice = "更新余额 · 60 秒缓存"; return; }
             const channel = visible()[cursor];
             if (!channel) return;
             const rows = pool();
@@ -728,7 +766,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
                 const cells = plain.length + (plain.match(/[一-龥]/g)?.length ?? 0);
                 return `  ${theme.bg("selectedBg", row + " ".repeat(Math.max(0, span - cells)))}`;
               });
-              const keys = tab === 0 ? "Enter 启停/解锁   ←→ 调序   * 余额" : "←→ 修改   Enter 应用";
+              const keys = tab === 0 ? "Enter 启停/解锁   ←→ 调序   R 刷新余额" : "←→ 修改   Enter 应用";
               return [...header, ...body, `  ${rule}`, `  ${notice ? accent(notice) : muted(hint)}`,
                 `  ${confirm ? warning(`确认${confirm}？ Enter 确认 · Esc 退出`) : dim(`Esc 退出   ${compact ? "Tab 切换   " : ""}${keys}`)}`];
             },
