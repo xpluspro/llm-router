@@ -3,7 +3,8 @@ import test from "node:test";
 import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ChannelConfig, HeadersReceived, openAttempt } from "../src/adapters.js";
 import type { ChannelsConfig } from "../src/index.js";
-import { createRoutedStream, recoverBalance } from "../src/router.js";
+import { BalanceCache } from "../src/balance.js";
+import { createRoutedStream, formatStatus, recoverBalance } from "../src/router.js";
 import { RouterState } from "../src/state.js";
 
 const model = { id: "logical", api: "openai-completions", provider: "smart-provider", reasoning: false } as Model;
@@ -178,6 +179,7 @@ for (const committed of [false, true]) {
     const result = await stream.result();
     assert.equal(result.stopReason, "aborted");
     assert.equal(result.errorMessage, "user stopped");
+    assert.deepEqual(h.state.sessionUsage().map(row => row.inFlight), committed ? [0] : []);
     assert.equal(h.calls[0]!.options.signal!.aborted, true);
     assert.deepEqual(h.attempted(), ["primary"]);
     assert.equal(h.cooldown(), 0);
@@ -285,6 +287,7 @@ test("HTTP 402 pauses the shared key across models until immediate recovery with
   });
   await expectBackup(h.request());
   assert.equal(h.state.isBalanceBlocked(primary.apiKeyEnv), true);
+  assert.match(formatStatus(model.id, config(), { compact: true, state: h.state }), /⛔ primary 余额不足.*backup/);
   assert.equal(h.cooldown(), 0);
   funded = true;
   h.clock.advance(3_600_000);
@@ -317,6 +320,87 @@ test("HTTP 429 passes Retry-After to state and routes directly to primary at exp
   h.clock.advance(1);
   assert.equal((await h.request().result()).model, primary.id);
   assert.deepEqual(h.attempted(), ["primary", "backup", "backup", "primary"]);
+});
+
+test("TTFT starts at each attempt, excludes empty events and preserves last valid session TPS", async () => {
+  let tokens = 42;
+  const h = harness(async function* ({ channel }) {
+    if (channel === primary) {
+      h.clock.advance(4000);
+      throw new Error("disconnect");
+    }
+    const partial = message(channel.id, "answer", tokens);
+    h.clock.advance(300);
+    yield { type: "text_delta", contentIndex: 0, delta: "", partial };
+    h.clock.advance(500);
+    yield { type: "text_delta", contentIndex: 0, delta: "answer", partial };
+    h.clock.advance(1000);
+    yield { type: "done", reason: "stop", message: partial };
+  });
+  const footer = () => formatStatus(model.id, config(), { compact: true, state: h.state });
+  assert.equal(footer(), "Router · 待出流");
+  await h.request().result();
+  assert.equal(footer(), "backup (0.8s · 42t/s)");
+  tokens = 29;
+  await h.request().result();
+  assert.equal(footer(), "backup (0.8s · 42t/s)");
+  assert.match(formatStatus(model.id, config(), { state: h.state }), /本会话实际使用\nbackup\s+logical\s+出流 2 次.*TTFT 0.8s.*TPS 42t\/s\n当前模型路由池.*历史 TPS/);
+  h.state.clearSessionUsage();
+  await h.request().result();
+  assert.equal(footer(), "backup (0.8s)");
+  assert.match(formatStatus(model.id, config(), { state: h.state }), /42.0 tok\/s/);
+});
+
+test("shared dashboard distinguishes concurrent expensive output from history and folds older routes before warnings", () => {
+  const state = new RouterState();
+  const footer = (columns = 120) => formatStatus(model.id, config(), { state, compact: true, columns });
+  const exp = state.recordCommit("gpt-6.2-astra", { ...backup, id: "cctq-exp", tier: "expensive" }, 500);
+  for (const id of ["first", "second", "third", "latest"]) state.finishCommit(state.recordCommit("other", { ...primary, id }, 720));
+  assert.match(footer(), /⚠ 高价 astra@cctq-exp/);
+  state.finishCommit(exp);
+  assert.match(footer(), /⚠ 曾用 astra@cctq-exp/);
+  assert.match(footer(42), /^latest │ ⚠ 曾用 astra@cctq-exp │ \+3$/);
+  state.recordFailure("m", "blocked", 0, { kind: "balance" }, "BLOCKED_KEY");
+  assert.match(footer(24), /⛔ blocked 余额不足.*⚠ 曾用 astra@cctq-exp/);
+  state.clearBalanceBlock("BLOCKED_KEY");
+  state.clearSessionUsage();
+  assert.equal(footer(), "Router · 待出流");
+});
+
+test("short model names only disambiguate shared channels and fall back to full names on collisions", () => {
+  const state = new RouterState();
+  const footer = () => formatStatus(model.id, config(), { compact: true, state });
+  state.finishCommit(state.recordCommit("gpt-6.2-astra", primary, 1200));
+  assert.equal(footer(), "primary (1.2s)");
+  state.finishCommit(state.recordCommit("gemini-4-neon", primary, 800));
+  assert.equal(footer(), "neon@primary (0.8s) │ astra@primary (1.2s)");
+  state.finishCommit(state.recordCommit("gpt-6.3-astra", primary, 900));
+  assert.match(footer(), /gpt-6.3-astra@primary.*gpt-6.2-astra@primary/);
+});
+
+test("balance updates the dashboard without delaying output, warns below threshold but never pauses", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const state = new RouterState(new BalanceCache({ fetch: () => pending.promise }));
+  const channel = { ...primary, apiKeyEnv: "TEST_FOOTER_KEY" };
+  const route = createRoutedStream({ state, openAttempt: (channel, _model, _context, options, headers) => successful({ channel, options, headers }) });
+  const footer = () => formatStatus(model.id, config(), { state, compact: true });
+  process.env.TEST_FOOTER_KEY = "test-only";
+  try {
+    const result = await route(model, context, {}, config([channel]), "child").result();
+    assert.equal(result.stopReason, "stop");
+    assert.doesNotMatch(footer(), /\$/);
+    const update = Promise.withResolvers<void>();
+    state.subscribe(update.resolve);
+    pending.resolve(Response.json({ data: { total_available: 600_000 } }));
+    await update.promise;
+    assert.match(footer(), /^⚠ primary 低余额 \$1.20/);
+    assert.equal(state.isBalanceBlocked(channel.apiKeyEnv), false);
+    state.clearSessionUsage();
+    await route(model, context, {}, config([{ ...channel, lowBalanceUsd: 1.2 }]), "parent").result();
+    assert.match(footer(), /^primary \$1.20/);
+  } finally {
+    delete process.env.TEST_FOOTER_KEY;
+  }
 });
 
 test("slow output is kept, ranked last for 120s, and still usable as the only channel", async () => {

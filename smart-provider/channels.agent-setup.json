@@ -30,6 +30,7 @@
     },
     {
       "id": "cctq-exp",
+      "tier": "expensive",
       "protocol": "openai",
       "api": "openai-responses",
       "baseUrl": "https://www.cctq.ai/v1",
@@ -40,6 +41,7 @@
     },
     {
       "id": "micu",
+      "tier": "expensive",
       "protocol": "openai",
       "api": "openai-responses",
       "baseUrl": "https://www.micuapi.ai/v1",

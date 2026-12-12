@@ -10,7 +10,7 @@ import {
 import { isPreResponseTransportFailure, openAttempt, type ChannelConfig } from "./adapters.js";
 import type { ChannelsConfig } from "./index.js";
 import { classifyFailure, type Failure } from "./failure.js";
-import { getState, type RouterState } from "./state.js";
+import { getState, type RouterState, type SessionUsage } from "./state.js";
 
 export const FIRST_CONTENT_TIMEOUT_MS = 120_000;
 
@@ -135,7 +135,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           controller.abort(new Error("等待首个输出超时"));
         }, FIRST_CONTENT_TIMEOUT_MS);
 
-        let committed = false;
+        let committed: SessionUsage | undefined;
         let firstContentAt = 0;
         let partial: AssistantMessage | undefined;
         const buffered: AssistantMessageEvent[] = [];
@@ -152,6 +152,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
         try {
           if (options.signal?.aborted) onAbort();
           if (controller.signal.aborted) throw controller.signal.reason;
+          const attemptStartedAt = now();
           iterator = open(channel, model, context, { ...options, signal: controller.signal }, (h, s) => {
             responseHeaders = h;
             responseStatus = s;
@@ -182,13 +183,15 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
             if (event.type === "done") {
               if (!committed) throw new Error(`Channel '${channel.id}' returned no content`);
               clearTimer(timer);
+              const finishedAt = now();
               state.recordSuccess(
                 model.id,
                 channel.id,
-                now() - firstContentAt,
+                finishedAt - firstContentAt,
                 event.message.usage.tokensMissing ? 0 : event.message.usage.output,
                 revision,
-                now(),
+                finishedAt,
+                committed,
               );
               output.push(event);
               output.end(event.message);
@@ -196,9 +199,9 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
             }
             partial = event.partial;
             if (!committed && meaningful(event)) {
-              committed = true;
               firstContentAt = now();
               clearTimer(timer);
+              committed = state.recordCommit(model.id, channel, firstContentAt - attemptStartedAt, firstContentAt);
               onCommit?.(channel.id);
               for (const pending of buffered) output.push(pending);
               buffered.length = 0;
@@ -222,6 +225,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           }
         } finally {
           clearTimer(timer);
+          if (committed) state.finishCommit(committed);
           options.signal?.removeEventListener("abort", onAbort);
           controller.abort();
           if (iterator?.return) void Promise.resolve(iterator.return()).catch(() => undefined);
@@ -254,24 +258,121 @@ function describeHealth(row: { state: string; cooldown: number; reason?: Failure
   return row.state === "slow" ? "低速降级" : "就绪";
 }
 
-export function formatStatus(model: string, channels: ChannelsConfig, _sessionId?: string, compact = false, lastChannel?: string): string {
+interface StatusOptions {
+  state?: RouterState;
+  compact?: boolean;
+  columns?: number;
+}
+
+function usageInfo(state: RouterState, row: SessionUsage) {
+  const balance = state.balances.peek(row);
+  const blocked = state.isBalanceBlocked(row.apiKeyEnv);
+  const usd = balance?.value.kind === "usd" ? balance.value.usd : undefined;
+  const amount = usd !== undefined ? `$${usd.toFixed(2)}` : balance ? "不限额" : "";
+  return {
+    blocked,
+    low: !blocked && usd !== undefined && usd < (row.lowBalanceUsd ?? 2),
+    amount: blocked ? "" : balance?.stale ? `${amount}（过期）` : amount,
+    ttft: `${(row.lastTtftMs / 1000).toFixed(1)}s`,
+    tps: row.lastTps === undefined ? "" : `${Math.round(row.lastTps)}t/s`,
+  };
+}
+
+function shortModel(id: string): string {
+  return id.replace(/^.*\//, "").replace(/^(?:gpt|gemini|claude)-[\d.]+-/i, "");
+}
+
+// omp runs on Bun, which measures terminal cells (not UTF-16 code units).
+declare const Bun: { stringWidth(text: string): number };
+
+interface Segment {
+  label: string;
+  speed: string;
+  risk: boolean;
+  active: boolean;
+}
+
+function fitFooter(parts: Segment[], columns: number): string {
+  if (!parts.length) return "Router · 待出流";
+  const divider = " │ ";
+  let width = (parts.length - 1) * Bun.stringWidth(divider);
+  for (const part of parts) width += Bun.stringWidth(part.label) + Bun.stringWidth(part.speed);
+  for (const active of [false, true]) {
+    for (let i = parts.length - 1; i >= 0 && width > columns; i--) {
+      const part = parts[i]!;
+      if (part.active !== active) continue;
+      width -= Bun.stringWidth(part.speed);
+      part.speed = "";
+    }
+  }
+  let hidden = 0;
+  for (let i = parts.length - 1; i >= 0 && width > columns; i--) {
+    const part = parts[i]!;
+    if (part.risk || part.active) continue;
+    width -= Bun.stringWidth(part.label) + Bun.stringWidth(divider);
+    width += hidden === 0 ? Bun.stringWidth(`${divider}+1`) : String(hidden + 1).length - String(hidden).length;
+    hidden++;
+    parts.splice(i, 1);
+  }
+  // The budget is soft: never hide a billing alert just to fit the terminal.
+  const visible = parts.map(part => part.label + part.speed);
+  if (hidden) visible.push(`+${hidden}`);
+  return visible.join(divider);
+}
+
+function compactStatus(state: RouterState, usage: readonly SessionUsage[], columns: number): string {
+  const parts: Segment[] = [];
+  for (const id of state.blockedChannels()) {
+    parts.push({ label: `⛔ ${id} 余额不足`, speed: "", risk: true, active: false });
+  }
+  const names = new Map<string, Map<string, number>>();
+  for (const { channelId, modelId } of usage) {
+    let models = names.get(channelId);
+    if (!models) names.set(channelId, models = new Map());
+    const name = shortModel(modelId);
+    models.set(name, (models.get(name) ?? 0) + 1);
+  }
+  for (const row of usage) {
+    const { blocked, low, amount, ttft, tps } = usageInfo(state, row);
+    const expensive = row.tier === "expensive";
+    if (blocked && !expensive) continue;
+    const active = row.inFlight > 0 || row === usage[0];
+    const short = shortModel(row.modelId);
+    const models = names.get(row.channelId)!;
+    const collision = models.get(short)! > 1;
+    const multi = collision || models.size > 1;
+    const id = multi || expensive ? `${collision ? row.modelId : short}@${row.channelId}` : row.channelId;
+    const prefix = expensive ? (active ? "⚠ 高价 " : "⚠ 曾用 ") : low ? "⚠ " : "";
+    parts.push({
+      label: `${prefix}${id}${low ? " 低余额" : ""}${amount ? ` ${amount}` : ""}`,
+      speed: ` (${ttft}${tps ? ` · ${tps}` : ""})`,
+      risk: expensive || low,
+      active,
+    });
+  }
+  return fitFooter(parts, columns);
+}
+
+export function formatStatus(model: string, channels: ChannelsConfig, options: StatusOptions = {}): string {
+  const state = options.state ?? getState();
+  const usage = state.sessionUsage();
+  if (options.compact) return compactStatus(state, usage, options.columns ?? 120);
+  const lines = ["本会话实际使用"];
+  if (!usage.length) lines.push("待出流");
+  for (const row of usage) {
+    const { blocked, low, amount, ttft, tps } = usageInfo(state, row);
+    const price = row.tier === "expensive" ? "  ⚠ 高价" : "";
+    const risk = blocked ? "⛔ 余额不足" : low ? `⚠ 低余额 ${amount}` : amount || "未知";
+    lines.push(`${row.channelId}  ${row.modelId}  出流 ${row.commits} 次  ·  余额 ${risk}  ·  TTFT ${ttft}  ·  TPS ${tps || "无样本"}${price}`);
+  }
+  lines.push(`当前模型路由池 · ${model} · 历史 TPS`);
   const config = channels.models[model];
-  if (!config) return `Smart Provider: unknown model '${model}'.`;
-  const state = getState();
+  if (!config) return [...lines, `Smart Provider: unknown model '${model}'.`].join("\n");
   const rows = state.snapshot(model, config.channels);
-  const preferred = rows.find(row => row.state === "ready") ?? rows.find(row => row.state === "slow");
-  const actual = lastChannel ? `最近出流 ${lastChannel}` : "尚未出流";
-  const alerts = rows
-    .filter(row => row.state === "balance" || row.reason === "rate" || row.reason === "quota")
-    .map(row => `${row.channel} ${describeHealth(row)}`);
-  const readyCount = rows.filter(row => row.state === "ready" || row.state === "slow").length;
-  const summary = [`Router`, actual, ...alerts, model, `首选 ${preferred?.channel ?? "—"}`, `${readyCount}/${rows.length} 可用`].join(" · ");
-  if (compact) return summary;
   const width = Math.max(4, ...rows.map(row => row.channel.length));
-  const lines = rows.map((row, index) => {
-    const health = describeHealth(row);
+  rows.forEach((row, index) => {
     const rate = row.tps === undefined ? "无样本" : `${row.tps.toFixed(1)} tok/s`;
-    return `${index + 1}  ${row.channel.padEnd(width)}  ${health}  ·  ${rate}`;
+    lines.push(`${index + 1}  ${row.channel.padEnd(width)}  ${describeHealth(row)}  ·  ${rate}`);
   });
-  return [summary, ...lines].join("\n");
+  return lines.join("\n");
 }

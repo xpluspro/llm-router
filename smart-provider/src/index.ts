@@ -3,6 +3,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { formatStatus, recoverBalance, routedStream } from "./router.js";
+import { getState } from "./state.js";
 import type { ChannelConfig, ChannelProtocol } from "./adapters.js";
 export type { ChannelConfig } from "./adapters.js";
 import {
@@ -48,6 +49,19 @@ const SUPPORTED_APIS: Record<Protocol, readonly string[]> = {
 
 function positiveInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+function spendingOptions({ tier, lowBalanceUsd }: Record<string, unknown>, label: string): Pick<ChannelConfig, "tier" | "lowBalanceUsd"> {
+  if (tier !== undefined && tier !== "standard" && tier !== "expensive") {
+    throw new Error(`${label}.tier must be standard or expensive`);
+  }
+  if (lowBalanceUsd !== undefined && (typeof lowBalanceUsd !== "number" || !Number.isFinite(lowBalanceUsd) || lowBalanceUsd <= 0)) {
+    throw new Error(`${label}.lowBalanceUsd must be a positive number`);
+  }
+  return {
+    ...(tier === undefined ? {} : { tier }),
+    ...(lowBalanceUsd === undefined ? {} : { lowBalanceUsd }),
+  };
 }
 
 function validateChannel(value: unknown, model: string, index: number): ChannelConfig {
@@ -96,6 +110,7 @@ function validateChannel(value: unknown, model: string, index: number): ChannelC
     ...(api === undefined ? {} : { api }),
     ...(headers === undefined ? {} : { headers: { ...headers } as Record<string, string> }),
     ...(headerTimeoutMs === undefined ? {} : { headerTimeoutMs }),
+    ...spendingOptions(value, label),
   };
 }
 
@@ -172,6 +187,7 @@ function validateProviderSource(value: unknown, index: number): ProviderSourceCo
     ...(api === undefined ? {} : { api }),
     ...(headers === undefined ? {} : { headers: { ...headers } as Record<string, string> }),
     ...(headerTimeoutMs === undefined ? {} : { headerTimeoutMs }),
+    ...spendingOptions(value, label),
     ...(validatedInclude === undefined ? {} : { include: validatedInclude }),
     ...(validatedExclude === undefined ? {} : { exclude: validatedExclude }),
     ...(validatedAliases === undefined ? {} : { aliases: validatedAliases }),
@@ -360,10 +376,8 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
     ...(baseConfig.discovery ? { discovery: baseConfig.discovery } : {}),
   };
 
-  let sessionId = "";
+  const state = getState();
   let current: ExtensionContext | undefined;
-  const recent = new Map<string, string>();
-  const routeKey = (session: string, model: string) => `${session}\u0000${model}`;
 
   const registerRouterProvider = () => {
     const models = providerModels(channels);
@@ -379,13 +393,7 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
       apiKey: firstChannel.apiKeyEnv,
       baseUrl: firstChannel.baseUrl,
       models,
-      stream: (model, context, options) => {
-        const owner = sessionId;
-        return routedStream(model, context, options, channels, options.sessionId ?? owner, channel => {
-          recent.set(routeKey(owner, model.id), channel);
-          if (current && sessionId === owner && current.model?.provider === PROVIDER && current.model.id === model.id) refreshStatus(current);
-        });
-      },
+      stream: (model, context, options) => routedStream(model, context, options, channels),
     });
   };
 
@@ -393,24 +401,29 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
 
   const refreshStatus = (ctx: ExtensionContext) => {
     current = ctx;
-    sessionId = ctx.sessionManager.getSessionId();
-    const activeModel = ctx.model?.provider === PROVIDER ? ctx.model.id : undefined;
-    ctx.ui.setStatus("router", activeModel ? formatStatus(activeModel, channels, sessionId, true, recent.get(routeKey(sessionId, activeModel))) : undefined);
+    const active = ctx.model?.provider === PROVIDER;
+    const columns = Math.min(120, process.stdout.columns || 120);
+    ctx.ui.setStatus("router", active ? formatStatus(ctx.model!.id, channels, { compact: true, columns }) : undefined);
   };
+  const unsubscribe = state.subscribe(() => {
+    if (current) refreshStatus(current);
+  });
+  pi.on("session_shutdown", () => unsubscribe());
   pi.on("session_start", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_switch", (_event, ctx) => refreshStatus(ctx));
-  pi.on("turn_end", (_event, ctx) => refreshStatus(ctx));
+  pi.on("turn_end", (_event, ctx) => {
+    refreshStatus(ctx);
+    state.refreshBalances();
+  });
   pi.on("session_branch", (_event, ctx) => refreshStatus(ctx));
   pi.on("session_clear", (_event, ctx) => {
-    sessionId = ctx.sessionManager.getSessionId();
-    for (const key of recent.keys()) if (key.startsWith(`${sessionId}\u0000`)) recent.delete(key);
-    refreshStatus(ctx);
+    current = ctx;
+    state.clearSessionUsage();
   });
 
   const showStatus = async (_args: string, ctx: ExtensionContext): Promise<void> => {
-    sessionId = ctx.sessionManager.getSessionId();
-    const activeModel = ctx.model?.provider === PROVIDER ? ctx.model.id : undefined;
-    const status = activeModel ? formatStatus(activeModel, channels, sessionId, false, recent.get(routeKey(sessionId, activeModel))) : "Router is inactive for the current model.";
+    const status = ctx.model?.provider === PROVIDER
+      ? formatStatus(ctx.model.id, channels) : "Router is inactive for the current model.";
     ctx.ui.notify(status, "info");
     refreshStatus(ctx);
   };

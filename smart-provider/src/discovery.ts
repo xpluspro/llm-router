@@ -3,6 +3,8 @@ import { dirname, resolve } from "node:path";
 import type { ChannelConfig, ChannelProtocol } from "./adapters.js";
 
 export interface ProviderSourceConfig {
+  tier?: "standard" | "expensive";
+  lowBalanceUsd?: number;
   id: string;
   protocol: ChannelProtocol;
   baseUrl: string;
@@ -379,6 +381,8 @@ export function aggregateDiscoveredModels(
         protocol: provider.protocol,
         baseUrl: provider.baseUrl,
         apiKeyEnv: provider.apiKeyEnv,
+        ...(provider.tier === undefined ? {} : { tier: provider.tier }),
+        ...(provider.lowBalanceUsd === undefined ? {} : { lowBalanceUsd: provider.lowBalanceUsd }),
         upstreamModel: discovered.upstreamModel,
         isReasoning,
         ...(provider.api === undefined ? {} : { api: provider.api }),

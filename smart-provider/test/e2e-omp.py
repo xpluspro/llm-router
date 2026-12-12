@@ -51,6 +51,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_GET(self):
+        # The host also probes unrelated local service discovery endpoints.
+        if self.path != "/api/usage/token":
+            self.send_error(404)
+            return
+        if (self.headers.get("Accept") != "application/json"
+                or self.headers.get("User-Agent") != "omp-smart-provider/0.1"
+                or self.headers.get("Authorization") not in ("Bearer local-primary", "Bearer local-backup")):
+            self.server.errors.append(f"unexpected balance request: {self.path}")
+            self.send_error(400)
+            return
+        body = json.dumps({"data": {"total_available": 3920000}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         server = self.server
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -166,7 +184,7 @@ class TUI:
                    "--thinking", "off", "--system-prompt", "Reply briefly. This is a local acceptance test."]
         self.tmux("new-session", "-d", "-s", self.name, "-c", str(self.tmp / "work"), "-x", "220", "-y", "55", *command)
         self.tmux("set-option", "-s", "escape-time", "0")
-        self.see("尚未出流", timeout=25)
+        self.see("Router · 待出流", timeout=25)
 
 
 def balance(ui, relay):
@@ -176,8 +194,8 @@ def balance(ui, relay):
     for command in ("/router", "/router status", "/router-status"):
         ui.command(command, r"1\s+primary\s+就绪")
     ui.turn("First request", "B1-FALLBACK")
-    ui.until(lambda s: any("最近出流 backup" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
-    ui.command("/router status", r"2\s+alias\s+余额不足")
+    ui.until(lambda s: any("backup $7.84 (" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
+    ui.command("/router status", r"(?s)本会话实际使用\s+backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足")
     ui.turn("Try again", "B2-STILL-BACKUP")
     ui.command("/router recover primary", "已解除余额暂停")
     relay.plan.append(Reply("primary", "ok", "B3-RECOVERED"))
@@ -201,14 +219,14 @@ def limits(ui, relay):
 def precommit(ui, relay):
     relay.plan.extend([Reply("primary", "empty"), Reply("middle", "error"), Reply("backup", "ok", "P1-SURVIVED")])
     ui.turn("An empty stop then stream error must fail over", "P1-SURVIVED")
-    ui.see("最近出流 backup")
+    ui.see("backup $7.84 (")
     ui.command("/router status", r"(?s)1\s+primary\s+冷却.*?2\s+middle\s+冷却")
 
 
 def postcommit(ui, relay):
     relay.plan.append(Reply("primary", "error", "C1-PARTIAL"))
     ui.turn("Fail after content", "E2E upstream stream broke")
-    ui.see("最近出流 primary")
+    ui.see("primary $7.84 (")
     ui.command("/router status", r"1\s+primary\s+冷却")
 
 

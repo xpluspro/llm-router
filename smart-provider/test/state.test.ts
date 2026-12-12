@@ -56,6 +56,32 @@ test("only a measured fast stream clears an active demotion", () => {
   assert.equal(state.snapshot("m", [{ id: "ch" }], 6_000)[0]!.tps, 30);
 });
 
+test("concurrent commits share usage; late completion after clear cannot change the new board", () => {
+  const state = new RouterState();
+  const channel = { id: "relay", protocol: "openai" as const, apiKeyEnv: "UNUSED_TEST_ENV", upstreamModel: "a",
+    baseUrl: "https://relay.example/v1", headers: { "User-Agent": "safe", Authorization: "unsafe" } };
+  const a = state.recordCommit("a", channel, 100, 100);
+  const b = state.recordCommit("a", channel, 400, 700);
+  assert.equal(a.inFlight, 2);
+  assert.equal(a.commits, 2);
+  assert.equal(a.lastTtftMs, 400);
+  assert.deepEqual(a.headers, { "User-Agent": "safe" });
+  state.recordSuccess("a", "relay", 1000, 35, 0, 1100, a);
+  state.finishCommit(a);
+  assert.equal(b.inFlight, 1);
+  assert.equal(b.lastTps, 35);
+  state.clearSessionUsage();
+  const next = state.recordCommit("a", channel, 50, 1200);
+  state.recordSuccess("a", "relay", 1000, 42, 0, 1700, b);
+  state.finishCommit(b);
+  state.recordSuccess("a", "relay", 999, 50, 0, 2199, next);
+  state.finishCommit(next);
+  assert.equal(state.sessionUsage()[0]?.commits, 1);
+  assert.equal(next.lastTps, undefined);
+  assert.equal(next.inFlight, 0);
+  assert.equal(state.snapshot("a", [channel])[0]?.tps, 42);
+});
+
 test("a balance block follows the credential across models until explicitly cleared", () => {
   const state = new RouterState();
   const primary = { id: "primary", apiKeyEnv: "KEY_A" };

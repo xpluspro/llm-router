@@ -57,6 +57,20 @@ test("validates optional channel headers and header deadlines", () => {
   assert.throws(() => parseChannelsConfig(badHeaders), /headers must be an object of string values/);
 });
 
+test("static and discovered channels accept only known tiers and finite positive USD thresholds", () => {
+  for (const isProvider of [false, true]) {
+    const parse = (tier: unknown, lowBalanceUsd: unknown) => {
+      const entry = { ...valid.models.fast.channels[0], tier, lowBalanceUsd };
+      return isProvider ? parseChannelsConfig({ providers: [entry] }).providers![0]!
+        : parseChannelsConfig({ models: { fast: { ...valid.models.fast, channels: [entry] } } }).models.fast.channels[0]!;
+    };
+    assert.equal(parse("standard", 0.25).lowBalanceUsd, 0.25);
+    assert.equal(parse("expensive", 3).tier, "expensive");
+    for (const tier of [null, 0, "cheap"]) assert.throws(() => parse(tier, 2), /tier/);
+    for (const limit of [null, 0, -1, NaN, Infinity, "2"]) assert.throws(() => parse("standard", limit), /lowBalanceUsd/);
+  }
+});
+
 test("rejects empty channel chains and duplicate channel identities", () => {
   assert.throws(() => parseChannelsConfig({ models: { fast: { ...valid.models.fast, channels: [] } } }), /non-empty ordered array/);
   const duplicate = structuredClone(valid);

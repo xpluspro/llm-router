@@ -75,6 +75,8 @@ test("aggregates multi-provider models in priority order with filters, aliases, 
       api: "openai-responses",
       baseUrl: "https://backup.example/v1",
       apiKeyEnv: "BACKUP_KEY",
+      tier: "expensive",
+      lowBalanceUsd: 3.75,
       aliases: { "gpt-6.2-astra-preview": "gpt-6.2-astra" },
     },
     {
@@ -127,6 +129,9 @@ test("aggregates multi-provider models in priority order with filters, aliases, 
     ["backup", "gpt-6.2-astra-preview"],
   ]);
   assert.equal(models["gpt-6.2-astra"]?.contextWindow, 200_000);
+  assert.equal(models["gpt-6.2-astra"]?.channels[1]?.tier, "expensive");
+  assert.equal(models["gpt-6.1-sol"]?.channels[0]?.lowBalanceUsd, 3.75);
+  assert.equal(models["gpt-6.2-astra"]?.channels[0]?.tier, undefined);
   assert.equal(models["gpt-6.2-astra"]?.maxTokens, 16_000);
   assert.equal(models["gpt-6.2-astra"]?.reasoning, true);
 

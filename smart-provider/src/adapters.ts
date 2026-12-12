@@ -15,6 +15,8 @@ import { classifyFailure, type Failure } from "./failure.js";
 export type ChannelProtocol = "openai" | "anthropic" | "google";
 
 export interface ChannelConfig {
+  tier?: "standard" | "expensive";
+  lowBalanceUsd?: number;
   id: string;
   protocol: ChannelProtocol;
   baseUrl: string;
@@ -58,7 +60,7 @@ const AUTH_HEADER_NAMES: Record<string, true> = {
   "x-goog-api-key": true,
 };
 
-function withoutCredentials(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+export function withoutCredentials(headers: Record<string, string> | undefined): Record<string, string> | undefined {
   if (!headers) return undefined;
   const safe: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {

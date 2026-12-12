@@ -1,3 +1,5 @@
+import { withoutCredentials, type ChannelConfig } from "./adapters.js";
+import { BalanceCache } from "./balance.js";
 import type { Failure } from "./failure.js";
 
 export const DEFAULT_COOLDOWN_MS = 60_000;
@@ -15,9 +17,77 @@ interface Health {
   successCount: number;
 }
 
+export interface SessionUsage extends Pick<ChannelConfig, "apiKeyEnv" | "baseUrl" | "headers" | "lowBalanceUsd"> {
+  channelId: string;
+  modelId: string;
+  tier: NonNullable<ChannelConfig["tier"]>;
+  commits: number;
+  lastTtftMs: number;
+  lastTps?: number;
+  lastUsedAt: number;
+  inFlight: number;
+}
+
 export class RouterState {
   private readonly channels = new Map<string, Health>();
-  private readonly balances = new Set<string>();
+  private readonly blocked = new Map<string, string>();
+  private readonly usage = new Map<string, SessionUsage>();
+  private readonly listeners = new Set<() => void>();
+
+  constructor(readonly balances = new BalanceCache()) {}
+
+  subscribe(listener: () => void) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private readonly notify = () => {
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* A detached UI must not interrupt streaming. */ }
+    }
+  };
+
+  sessionUsage(): readonly Readonly<SessionUsage>[] {
+    return Array.from(this.usage.values()).reverse();
+  }
+
+  clearSessionUsage(): void {
+    this.usage.clear();
+    this.notify();
+  }
+
+  recordCommit(modelId: string, channel: ChannelConfig, ttftMs: number, now = Date.now()): SessionUsage {
+    const key = `${modelId}\0${channel.id}`;
+    const previous = this.usage.get(key);
+    const row: SessionUsage = previous ?? { modelId, channelId: channel.id, commits: 0, inFlight: 0,
+      apiKeyEnv: channel.apiKeyEnv, baseUrl: channel.baseUrl, tier: channel.tier ?? "standard",
+      lowBalanceUsd: channel.lowBalanceUsd, headers: withoutCredentials(channel.headers),
+      lastTtftMs: ttftMs, lastUsedAt: now };
+    row.commits++;
+    row.inFlight++;
+    row.lastTtftMs = ttftMs;
+    row.lastUsedAt = now;
+    // Move to the tail even if concurrent commits share a millisecond.
+    this.usage.delete(key);
+    this.usage.set(key, row);
+    if (!previous) void this.balances.refresh(row, this.notify);
+    this.notify();
+    return row;
+  }
+
+  finishCommit(row: SessionUsage): void {
+    // Keep the original handle: a completion after /clear belongs to the old board.
+    row.inFlight--;
+    this.notify();
+  }
+
+  refreshBalances(): void {
+    for (const row of this.usage.values()) void this.balances.refresh(row, this.notify);
+  }
+
+  blockedChannels(): Iterable<string> {
+    return this.blocked.values();
+  }
 
   private health(model: string, channelId: string): Health {
     const key = `${model}\u0000${channelId}`;
@@ -48,11 +118,13 @@ export class RouterState {
   }
 
   isBalanceBlocked(apiKeyEnv: string): boolean {
-    return this.balances.has(apiKeyEnv);
+    return this.blocked.has(apiKeyEnv);
   }
 
   clearBalanceBlock(apiKeyEnv: string): boolean {
-    return this.balances.delete(apiKeyEnv);
+    const cleared = this.blocked.delete(apiKeyEnv);
+    if (cleared) this.notify();
+    return cleared;
   }
 
   recordSuccess(
@@ -62,15 +134,19 @@ export class RouterState {
     outputTokens: number,
     revision: number,
     now = Date.now(),
+    session?: SessionUsage,
   ): void {
+    const tps = durationMs >= MIN_TPS_DURATION_MS && outputTokens >= MIN_TPS_TOKENS
+      ? (outputTokens * 1_000) / durationMs : undefined;
+    if (session && tps !== undefined) session.lastTps = tps;
     const health = this.health(model, channelId);
     health.successCount++;
     // A response started before a newer failure must not erase that failure's state.
     if (health.revision !== revision) return;
     health.cooldownUntil = 0;
     health.reason = undefined;
-    if (durationMs < MIN_TPS_DURATION_MS || outputTokens < MIN_TPS_TOKENS) return;
-    health.lastTps = (outputTokens * 1_000) / durationMs;
+    if (tps === undefined) return;
+    health.lastTps = tps;
     health.slowUntil = health.lastTps <= SLOW_TPS_THRESHOLD ? now + SLOW_COOLDOWN_MS : undefined;
   }
 
@@ -84,9 +160,10 @@ export class RouterState {
     const health = this.health(model, channelId);
     health.revision++;
     if (failure?.kind === "balance" && apiKeyEnv !== undefined) {
-      this.balances.add(apiKeyEnv);
+      this.blocked.set(apiKeyEnv, channelId);
       health.cooldownUntil = 0;
       health.reason = undefined;
+      this.notify();
       return;
     }
     const kind = failure?.kind ?? "other";
@@ -118,9 +195,9 @@ export class RouterState {
   }
 }
 
-let singleton: RouterState | undefined;
-
-/** All extension instances share this process's channel health state. */
+// The host can load separate extension module instances for subagents.
+const shared = Symbol.for("omp-smart-provider.state");
 export function getState(): RouterState {
-  return (singleton ??= new RouterState());
+  const host = globalThis as typeof globalThis & { [shared]?: RouterState };
+  return (host[shared] ??= new RouterState());
 }
