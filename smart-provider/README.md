@@ -4,7 +4,7 @@ Use an ordered list of providers for each model role in Oh My Pi. The extension 
 
 ## Install
 
-Copy this directory to `~/.omp/agent/extensions/smart-provider/`. Install the package dependencies there and edit `channels.json`. Use the API endpoint and model ID supplied by the upstream. Keep real deployment details in the installed copy. Restart omp after changing the extension or its configuration.
+Follow the [standalone installation steps](../README.md#install-v010) and edit the installed `channels.json`. Use the API endpoint and model ID supplied by the upstream. Keep real deployment details in the installed copy. Restart omp after changing the extension or its configuration.
 
 Select `router/<logical-model>` in the model picker, or set `modelRoles.default` in `~/.omp/agent/config.yml`. Apply the same pattern to the `plan`, `slow` and `smol` roles you want routed. When the extension owns retries, disable host retries and fallback chains for the deployment so a committed response cannot be replayed by a second layer.
 
@@ -65,7 +65,7 @@ Provide keys through the environment available to omp (or its private `.env`), n
 
 ## Routing a turn
 
-Each eligible channel gets 120 seconds to produce meaningful output. After exhausting the chain, recognized network failures before HTTP headers (including ECONNRESET) retry one affected non-expensive channel at a time, rotating after 2, 5, 10, 30 and then 60 seconds for up to 10 minutes. A reset does not prove non-delivery; retries may incur duplicate upstream charges. Cancellation stops the wait. Never replay committed output.
+The first output deadline is 120 seconds, shortened by a smaller enabled idle timeout or the remaining recovery budget. After exhausting the chain, recognized network failures before HTTP headers (including ECONNRESET) retry one affected non-expensive channel at a time, rotating after 2, 5, 10, 30 and then 60 seconds for up to 10 minutes. A reset does not prove non-delivery; retries may incur duplicate upstream charges. Cancellation stops the wait. Never replay committed output.
 
 - **Empty streams (`no data`) and non-user disconnects (`client gone`):** If a stream ends without meaningful output, times out before first output, returns an upstream error, or drops while `options.signal?.aborted` is `false`, the channel enters a 60-second cooldown. If nothing was committed yet, the router silently advances to the next channel in the same turn; if output already started, the error is surfaced and the channel still cools down for subsequent turns.
 - **User cancellation (Esc):** When `options.signal?.aborted` is `true`, the router aborts the upstream request and exits immediately without cooling down the channel or trying backups.
@@ -87,13 +87,14 @@ Balances are **remaining credit**, not the cost of the turn. On first output and
 
 Open `/router` to choose a channel, view usage or adjust process-wide expensive fallback, throughput and balance warnings. Tab switches channels, settings and usage. Usage is read-only: request shares include retries and subagents across models; +? marks missing token counts. Up/down pages through overflow. In Channels, type to filter, Enter toggles or recovers, and left/right changes priority. Esc exits. The 272K preference applies at the next agent-setup launch unless OMP_CONTEXT_CAP is set.
 
-Press uppercase `R` in Channels to refresh balances across all accounts, bypassing the cache (5-second cooldown). Lowercase `r` still filters. In Settings choose a stream idle deadline (off, 60, 180 or 300 seconds; default 180) and a consecutive continuation limit (off, 1, 3 or 5; default 3). Both persist next to channels.json. The idle deadline is separate from first output and network retry limits. Esc never schedules a continuation.
+Press uppercase `R` in Channels to refresh balances across all accounts, bypassing the cache (5-second cooldown). Lowercase `r` still filters. In Settings choose a stream idle deadline (off, 60, 180 or 300 seconds; default 180) and a consecutive continuation limit (off, 1, 3 or 5; default 3). Both persist next to channels.json. Once output starts, nonempty text, reasoning and tool argument deltas extend the idle deadline. Rediscovery keeps manual order and enabled states per model for channels that still exist. Esc never schedules a continuation.
 
 ## Focused local checks
 
 From `smart-provider/`, run:
 
 ```bash
+BUN_BE_BUN=1 omp install --frozen-lockfile
 BUN_BE_BUN=1 omp run typecheck
 BUN_BE_BUN=1 omp test test/
 python3 test/e2e-omp.py
