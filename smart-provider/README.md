@@ -42,7 +42,7 @@ Instead of duplicating every model under `models`, `channels.json` can declare a
 }
 ```
 
-On startup (and when you run `/router refresh`), the extension fetches `/models` from each configured provider concurrently, filters by optional `include` / `exclude` regexes, normalizes names through `aliases`, and aggregates matching models into ordered failover chains following `providers` order. Discovered catalogs are cached on disk (`.router-discovery-cache.json` beside `channels.json`, 30-minute TTL by default) so an unreachable upstream falls back to the last known catalog. Explicit `models` entries remain supported and override discovered models of the same name.
+On startup (and when you run model discovery inside `/router`), the extension fetches `/models` from each configured provider concurrently, filters by optional `include` / `exclude` regexes, normalizes names through `aliases`, and aggregates matching models into ordered failover chains following `providers` order. Discovered catalogs are cached on disk (`.router-discovery-cache.json` beside `channels.json`, 30-minute TTL by default) so an unreachable upstream falls back to the last known catalog. Explicit `models` entries remain supported and override discovered models of the same name.
 
 ## Opt-in agent-setup profile
 
@@ -72,22 +72,22 @@ Each eligible channel gets one attempt in priority order, with 120 seconds to pr
 - **User cancellation (Esc):** When `options.signal?.aborted` is `true`, the router aborts the upstream request and exits immediately without cooling down the channel or trying backups.
 - **Pre-response transport failures and HTTP 400:** Fail over for the current turn without cooling down the channel so a brief local disconnect or shared bad request does not lock out healthy channels.
 - **Slow streams (soft demotion):** When a stream completes with at least 30 output tokens over at least 1 second and measures `<= 15 tok/s`, the result is kept intact and the channel is demoted behind faster channels for 120 seconds. If it is the only available channel, it remains usable.
-- **Billing and rate limits:** An explicit insufficient-balance response (HTTP 402 or billing message) pauses every channel sharing that `apiKeyEnv` until you run `/router recover <channel>`. Rate limits and quota errors honor `Retry-After` (or default to 60 seconds). Cooldowns expire naturally without synthetic probe requests.
+- **Billing and rate limits:** An explicit insufficient-balance response (HTTP 402 or billing message) pauses every channel sharing that `apiKeyEnv` until you select the channel in `/router` and choose billing recovery. Rate limits and quota errors honor `Retry-After` (or default to 60 seconds). Cooldowns expire naturally without synthetic probe requests.
 
 ## Session dashboard
 
-The footer groups models and same-process agents by channel: `● micu-cheap $5.73 32次/186k 1.2s 36t/s`. A dot marks live output. Requests count at first meaningful output; token totals use reported usage including cache once, not estimates. `/clear` resets the counters. Narrow screens drop historical timings, then fold older entries into `+N`. `/router status` shows exact counts per model.
+The footer groups models and same-process agents by channel: `● micu-cheap $5.73 32次/186k 1.2s 36t/s`. A dot marks live output. Requests count at first meaningful output; token totals use reported usage including cache once, not estimates. `/clear` resets the counters. Narrow screens drop historical timings, then fold older entries into `+N`. The `/router` usage tab shows exact counts per model.
 
 The time is TTFT for the successful attempt. Speed is the last valid sample (at least 30 tokens and 1 second) for that channel and model. Narrow terminals drop speed and timing before balances.
 
 Both `providers[]` and `models.<model>.channels[]` accept these optional settings. Neither affects routing order:
 
 - `tier`: `standard` (default) or `expensive`. Expensive routes retain `⚠` in the footer.
-- `lowBalanceUsd`: a positive number (default `2`). `4zapi 低余额 $1.20` warns below that threshold without pausing requests. `4zapi 余额不足` instead indicates a billing rejection during inference; top up and run `/router recover 4zapi`.
+- `lowBalanceUsd`: a positive number (default `2`). `4zapi 低余额 $1.20` warns below that threshold without pausing requests. `4zapi 余额不足` instead indicates a billing rejection during inference; top up and select 4zapi in `/router` and choose billing recovery.
 
 Balances are **remaining credit**, not the cost of the turn. On first output and at turn end when due, omp queries `GET <origin>/api/usage/token` in the background using the channel's Bearer token and configured `User-Agent` (default `omp-smart-provider/0.1`). The result is shared for 60 seconds per origin and key variable. The smaller of token and valid user quota is shown at 500,000 units per USD; unlimited tokens show `不限额`. A failed or timed-out lookup (5 seconds) leaves the last known balance marked `过期`, or shows `余额未知` if unknown. This lookup never pauses or cools a channel.
 
-Use `/router status` or `/router-status` for two views: actual session usage by channel and model (commit count, balance, TTFT, TPS and warnings), then the current model's pool in configured order with availability, remaining cooldowns and historical throughput. Use `/router refresh` to re-discover models without restarting omp.
+Open `/router` to choose a channel, view usage or adjust process-wide expensive fallback, throughput and balance warnings. Enter selects; Esc exits. The 272K preference applies at the next agent-setup launch unless OMP_CONTEXT_CAP is set.
 
 ## Focused local checks
 

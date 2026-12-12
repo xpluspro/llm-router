@@ -30,6 +30,15 @@ export interface SessionUsage extends Pick<ChannelConfig, "apiKeyEnv" | "baseUrl
 }
 
 export class RouterState {
+  allowExpensive = true;
+  lowUsd?: number;
+  slowThreshold = SLOW_TPS_THRESHOLD;
+
+  setSlowThreshold(value: number) {
+    this.slowThreshold = value;
+    for (const health of this.channels.values()) health.slowUntil = undefined;
+  }
+
   private readonly channels = new Map<string, Health>();
   private readonly blocked = new Map<string, string>();
   private readonly usage = new Map<string, SessionUsage>();
@@ -153,7 +162,7 @@ export class RouterState {
     health.reason = undefined;
     if (tps === undefined) return;
     health.lastTps = tps;
-    health.slowUntil = health.lastTps <= SLOW_TPS_THRESHOLD ? now + SLOW_COOLDOWN_MS : undefined;
+    health.slowUntil = this.slowThreshold > 0 && health.lastTps <= this.slowThreshold ? now + SLOW_COOLDOWN_MS : undefined;
   }
 
   recordFailure(

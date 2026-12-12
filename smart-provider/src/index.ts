@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -368,6 +368,7 @@ function formatDiscoverySummary(models: Record<string, LogicalModelConfig>, resu
 
 export default async function smartProviderExtension(pi: ExtensionAPI): Promise<void> {
   const configPath = process.env[ENV_CONFIG] || DEFAULT_CONFIG;
+  const capFile = resolve(dirname(configPath), ".context-cap");
   const baseConfig = loadChannelsConfig(configPath);
   const initial = await resolveChannelsConfig(baseConfig, configPath);
   const channels: ChannelsConfig = {
@@ -379,6 +380,8 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   const state = getState();
   let current: ExtensionContext | undefined;
 
+  const defaults = new Map<string, ChannelConfig[]>();
+  const disabled = new Set<ChannelConfig>();
   const registerRouterProvider = () => {
     const models = providerModels(channels);
     const firstChannel = Object.values(channels.models)[0]?.channels[0]
@@ -393,7 +396,12 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
       apiKey: firstChannel.apiKeyEnv,
       baseUrl: firstChannel.baseUrl,
       models,
-      stream: (model, context, options) => routedStream(model, context, options, channels),
+      stream: (model, context, options) => {
+        const pool = channels.models[model.id];
+        if (!pool || !disabled.size) return routedStream(model, context, options, channels);
+        const enabled = pool.channels.filter(channel => !disabled.has(channel));
+        return routedStream(model, context, options, { models: { [model.id]: { ...pool, channels: enabled } } });
+      },
     });
   };
 
@@ -421,56 +429,139 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
     state.clearSessionUsage();
   });
 
-  const showStatus = async (_args: string, ctx: ExtensionContext): Promise<void> => {
-    const status = ctx.model?.provider === PROVIDER
-      ? formatStatus(ctx.model.id, channels) : "Router is inactive for the current model.";
-    ctx.ui.notify(status, "info");
-    refreshStatus(ctx);
+  const reload = async () => {
+    const base = loadChannelsConfig(configPath);
+    const { config, discovery } = await resolveChannelsConfig(base, configPath, { forceRefresh: true });
+    if (!Object.keys(config.models).length) return "没有可用模型，保留原配置";
+    channels.models = config.models;
+    channels.providers = base.providers;
+    channels.discovery = base.discovery;
+    disabled.clear();
+    defaults.clear();
+    registerRouterProvider();
+    return discovery ? formatDiscoverySummary(config.models, discovery) : "已重新加载静态配置";
   };
+
   pi.registerCommand("router", {
-    description: "Show router channel status, recover balance, or refresh discovered models",
-    handler: async (args, ctx) => {
-      const trimmed = args.trim();
-      if (trimmed === "" || trimmed === "status") {
-        await showStatus(args, ctx);
+    description: "路由面板 · 渠道、用量、优先级和余额恢复",
+    handler: async (_args, ctx) => {
+      const model = ctx.model?.provider === PROVIDER ? ctx.model.id : "";
+      const pool = () => channels.models[model]?.channels ?? [];
+      if (!ctx.hasUI) {
+        ctx.ui.notify(formatStatus(model, channels), "info");
         return;
       }
-      if (trimmed === "refresh") {
-        const reloaded = loadChannelsConfig(configPath);
-        if (!reloaded.providers || reloaded.providers.length === 0) {
-          channels.models = { ...reloaded.models };
-          registerRouterProvider();
-          ctx.ui.notify(`已重新加载静态配置（${Object.keys(channels.models).length} 个模型）`, "info");
-          refreshStatus(ctx);
-          return;
+      const pick = async (title: string, entries: { label: string; description?: string }[]) => {
+        const selected = await ctx.ui.select(title, entries);
+        return selected === undefined ? -1 : entries.findIndex(entry => entry.label === selected);
+      };
+      const reset = () => {
+        for (const channel of pool()) disabled.delete(channel);
+        const original = defaults.get(model);
+        if (original) channels.models[model]!.channels = original;
+        defaults.delete(model);
+      };
+      const updateBalances = () => Promise.all(pool().map(c => state.balances.refresh(c)));
+      void updateBalances();
+      try {
+        while (true) {
+          const rows = pool();
+          const health = state.snapshot(model, rows);
+          const usage = state.sessionUsage();
+          const enabled = (c: ChannelConfig) => !disabled.has(c) && (state.allowExpensive || c.tier !== "expensive");
+          const next = ["ready", "slow"].map(status => rows.find((c, j) => enabled(c) && health[j]!.state === status)).find(Boolean);
+          const entries = rows.map((c, j) => {
+            const h = health[j]!;
+            const status = disabled.has(c) ? "已停用" : !enabled(c) ? "成本拦截" : h.state === "balance" ? "余额不足" :
+              h.cooldown ? `冷却 ${Math.ceil(h.cooldown / 1000)}s` : h.state === "slow" ? "低速降级" : "就绪";
+            const b = state.balances.peek(c);
+            const amount = !b ? "余额未知" : b.value.kind === "usd" ? `$${b.value.usd.toFixed(2)}` : "不限额";
+            const u = usage.find(row => row.modelId === model && row.channelId === c.id);
+            return { label: `${j + 1}  ${c.id}  ${status}  ${c.tier === "expensive" ? "高价 · " : ""}${amount}${b?.stale ? " (过期)" : ""}`,
+              description: u ? `${u.inFlight ? "出流中 · " : ""}${u.commits} 次 · ${u.tokens} tokens · TTFT ${(u.lastTtftMs / 1000).toFixed(1)}s · TPS ${u.lastTps?.toFixed(1) ?? "—"}` : "未使用" };
+          });
+          const override = process.env.OMP_CONTEXT_CAP;
+          const capped = override !== undefined ? override !== "0" : !existsSync(capFile) || readFileSync(capFile, "utf8").trim() !== "0";
+          const currentWindow = ctx.model?.contextWindow;
+          const selection = await pick(`Router · ${model || "未使用路由"} · 下次 ${next?.id ?? "无可用渠道"}`, [
+            ...entries,
+            { label: "会话用量", description: "按渠道和模型查看明细" },
+            { label: `高价渠道  ${state.allowExpensive ? "允许" : "禁止"}`, description: "本进程 · 禁止后不自动升级" },
+            { label: `上下文上限  ${capped ? "272K" : "跟随上游"}`, description: `当前 ${currentWindow ?? "—"} · ${override === undefined ? "下次启动生效" : "环境变量覆盖"}` },
+            { label: `低速降级  ${state.slowThreshold ? `≤ ${state.slowThreshold} TPS` : "关闭"}`, description: "本进程 · 低速移至队尾 120 秒" },
+            { label: `余额预警  ${state.lowUsd === undefined ? "渠道默认" : `$${state.lowUsd}`}`, description: "仅提醒，不停用" },
+            { label: "更新余额", description: "使用 60 秒缓存，不重置渠道" },
+            { label: "恢复当前模型默认顺序与启用状态" },
+            { label: "重新发现模型", description: "重置所有临时渠道调整" },
+          ]);
+          if (selection < 0) return;
+          const channel = rows[selection];
+          if (channel) {
+            const actions = [disabled.has(channel) ? "启用" : "停用", "优先级上移", "优先级下移"];
+            if (state.isBalanceBlocked(channel.apiKeyEnv)) actions.unshift("充值后解除共享余额暂停");
+            const action = await ctx.ui.select(`渠道 · ${channel.id} · 当前模型`, actions);
+            if (!action) return;
+            if (action === "启用") disabled.delete(channel);
+            else if (action === "停用") {
+              if (rows.some(other => other !== channel && enabled(other))) disabled.add(channel);
+              else ctx.ui.notify("至少保留一个允许使用的渠道", "warning");
+            } else if (action === "充值后解除共享余额暂停") ctx.ui.notify(recoverBalance(channel), "info");
+            else {
+              const target = selection + (action === "优先级上移" ? -1 : 1);
+              if (rows[target]) {
+                if (!defaults.has(model)) defaults.set(model, rows.slice());
+                rows[selection] = rows[target]!;
+                rows[target] = channel;
+              }
+            }
+            continue;
+          }
+          switch (selection - rows.length) {
+            case 0: {
+              const lines = formatStatus(model, channels).split("\n");
+              if (!await ctx.ui.select("会话用量 · Esc 退出", lines)) return;
+              break;
+            }
+            case 1:
+              if (!state.allowExpensive && !await ctx.ui.confirm("允许高价渠道？", "低价渠道不可用或降级时可能增加费用。")) return;
+              state.allowExpensive = !state.allowExpensive;
+              break;
+            case 2: {
+              if (override !== undefined) {
+                ctx.ui.notify("请先 unset OMP_CONTEXT_CAP 并重新启动，当前由环境变量控制", "warning");
+                break;
+              }
+              if (capped && !await ctx.ui.confirm("解除 272K 上限？", "长上下文可能大幅增加费用。未声明窗口仍为 272K。")) return;
+              const tmp = `${capFile}.${process.pid}.tmp`;
+              try {
+                writeFileSync(tmp, capped ? "0" : "1", { mode: 0o600 });
+                renameSync(tmp, capFile);
+                ctx.ui.notify("已保存，重新启动 OMP 后生效", "info");
+              } catch { ctx.ui.notify("无法保存上下文设置，请检查目录权限", "error"); }
+              break;
+            }
+            case 3: {
+              const value = await ctx.ui.select("低速降级 · 新样本生效", ["关闭", "10 TPS", "15 TPS", "25 TPS"]);
+              if (!value) return;
+              state.setSlowThreshold(parseInt(value) || 0);
+              break;
+            }
+            case 4: {
+              const value = await ctx.ui.select("余额预警 · 美元", ["渠道默认", "1", "2", "5", "10"]);
+              if (!value) return;
+              state.lowUsd = value === "渠道默认" ? undefined : Number(value);
+              refreshStatus(ctx);
+              break;
+            }
+            case 5: await updateBalances(); break;
+            case 6: reset(); break;
+            case 7:
+              if (!await ctx.ui.confirm("重新发现模型？", "全部模型的临时顺序与停用项将重置。")) return;
+              try { ctx.ui.notify(await reload(), "info"); }
+              catch { ctx.ui.notify("刷新失败，请检查配置和网络", "error"); }
+          }
         }
-        const refreshed = await resolveChannelsConfig(reloaded, configPath, { forceRefresh: true });
-        if (Object.keys(refreshed.config.models).length === 0) {
-          ctx.ui.notify(`刷新失败，保留当前 ${Object.keys(channels.models).length} 个模型。${refreshed.discovery ? formatDiscoverySummary({}, refreshed.discovery) : ""}`, "warning");
-          return;
-        }
-        channels.models = { ...refreshed.config.models };
-        channels.providers = reloaded.providers;
-        channels.discovery = reloaded.discovery;
-        registerRouterProvider();
-        ctx.ui.notify(refreshed.discovery ? formatDiscoverySummary(channels.models, refreshed.discovery) : `已刷新 ${Object.keys(channels.models).length} 个模型`, "info");
-        refreshStatus(ctx);
-        return;
-      }
-      const [command, id, extra] = trimmed.split(/\s+/);
-      if (command === "recover" && id && !extra && ctx.model?.provider === PROVIDER) {
-        const channel = channels.models[ctx.model.id]?.channels.find(c => c.id === id);
-        if (channel) {
-          ctx.ui.notify(recoverBalance(channel), "info");
-          refreshStatus(ctx);
-          return;
-        }
-      }
-      ctx.ui.notify("用法：/router status | /router refresh | /router recover <当前模型的渠道名>", "warning");
+      } finally { refreshStatus(ctx); }
     },
-  });
-  pi.registerCommand("router-status", {
-    description: "Show router channel status",
-    handler: async (args, ctx) => showStatus(args, ctx),
   });
 }

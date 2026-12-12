@@ -64,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if (self.headers.get("Accept") != "application/json"
                 or self.headers.get("User-Agent") != "omp-smart-provider/0.1"
-                or self.headers.get("Authorization") not in ("Bearer local-primary", "Bearer local-backup")):
+                or self.headers.get("Authorization") not in self.server.balance_auth):
             self.server.errors.append(f"unexpected balance request: {self.path}")
             self.send_error(400)
             return
@@ -175,10 +175,15 @@ class TUI:
         self.tmux("paste-buffer", "-p", "-d", "-t", self.name)
         self.tmux("send-keys", "-t", self.name, "Enter")
 
-    def command(self, command, pattern):
-        count = len(re.findall(pattern, self.screen()))
-        self.send(command)
-        self.until(lambda screen: len(re.findall(pattern, screen)) > count, f"{command}: {pattern}")
+    def panel(self, pattern, actions=()):
+        self.send("/router")
+        self.see("· 下次 ")
+        for key, expected in actions:
+            self.tmux("send-keys", "-t", self.name, *key.split())
+            self.see(expected)
+        self.until(lambda screen: re.search(pattern, screen), pattern)
+        self.tmux("send-keys", "-t", self.name, "Escape")
+        self.until(lambda screen: "· 下次 " not in screen and "会话用量 · Esc" not in screen, "panel closed")
 
     def turn(self, prompt, marker):
         self.send(prompt)
@@ -196,14 +201,15 @@ class TUI:
 def balance(ui, relay):
     relay.plan.extend([Reply("primary", "balance"), Reply("backup", "ok", "B1-FALLBACK"),
                        Reply("backup", "ok", "B2-STILL-BACKUP")])
-    # Each slash alias must render the actual per-channel table, not send an LLM prompt.
-    for command in ("/router", "/router status", "/router-status"):
-        ui.command(command, r"1\s+primary\s+就绪")
+    ui.panel(r"已停用", [("Enter", "渠道 · primary"), ("Enter", "已停用")])
+    ui.panel(r"1\s+primary\s+就绪", [("Enter", "渠道 · primary"), ("Enter", "下次 primary")])
+    ui.panel(r"2\s+primary", [("Enter", "渠道 · primary"), ("Down Down Enter", "下次 alias")])
+    ui.panel(r"1\s+primary", [("Down Enter", "渠道 · primary"), ("Down Enter", "下次 primary")])
     ui.turn("First request", "B1-FALLBACK")
     ui.until(lambda s: any("backup $7.84 1次/" in line and "primary 余额不足" in line for line in s.splitlines()), "balance and actual output together in footer")
-    ui.command("/router status", r"(?s)本会话实际使用\s+backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足")
+    ui.panel(r"(?s)本会话实际使用.*?backup\s+balance\s+出流 1 次.*?TTFT.*?当前模型路由池.*?2\s+alias\s+余额不足", [("Down Down Down Enter", "会话用量 · Esc")])
     ui.turn("Try again", "B2-STILL-BACKUP")
-    ui.command("/router recover primary", "已解除余额暂停")
+    ui.panel(r"1\s+primary\s+就绪", [("Enter", "充值后解除共享余额暂停"), ("Enter", "下次 primary")])
     relay.plan.append(Reply("primary", "ok", "B3-RECOVERED"))
     ui.turn("Try after top up", "B3-RECOVERED")
 
@@ -226,14 +232,14 @@ def precommit(ui, relay):
     relay.plan.extend([Reply("primary", "empty"), Reply("middle", "error"), Reply("backup", "ok", "P1-SURVIVED")])
     ui.turn("An empty stop then stream error must fail over", "P1-SURVIVED")
     ui.see("backup $7.84 1次/")
-    ui.command("/router status", r"(?s)1\s+primary\s+冷却.*?2\s+middle\s+冷却")
+    ui.panel(r"(?s)1\s+primary\s+冷却.*?2\s+middle\s+冷却")
 
 
 def postcommit(ui, relay):
     relay.plan.append(Reply("primary", "error", "C1-PARTIAL"))
     ui.turn("Fail after content", "E2E upstream stream broke")
     ui.see("primary $7.84 1次/")
-    ui.command("/router status", r"1\s+primary\s+冷却")
+    ui.panel(r"1\s+primary\s+冷却")
 
 
 def cancel(ui, relay):
@@ -247,7 +253,7 @@ def cancel(ui, relay):
     # Escape restores the cancelled prompt in the editor. Clear it before pasting a command.
     ui.until(lambda s: "Working…" not in s, "idle editor after Escape")
     ui.tmux("send-keys", "-t", ui.name, "C-u")
-    ui.command("/router status", r"1\s+primary\s+就绪")
+    ui.panel(r"1\s+primary\s+就绪")
     ui.turn("Continue on the same healthy channel", "X1-SAME-CHANNEL")
 
 
@@ -255,7 +261,7 @@ def offline(ui, relay):
     relay.plan.extend(Reply(channel, "disconnect") for channel in ("primary", "middle", "backup"))
     relay.plan.append(Reply("primary", "ok", "ONLINE-AGAIN"))
     ui.turn("Network unavailable", "未冷却")
-    ui.command("/router status", r"(?s)1\s+primary\s+就绪.*?2\s+middle\s+就绪.*?3\s+backup\s+就绪")
+    ui.panel(r"(?s)1\s+primary\s+就绪.*?2\s+middle\s+就绪.*?3\s+backup\s+就绪")
     ui.turn("Network restored", "ONLINE-AGAIN")
 
 
@@ -291,6 +297,7 @@ def isolated(case):
                "SHELL": "/bin/sh", "TERM": "xterm-256color", "NO_PROXY": "127.0.0.1,localhost",
                "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"}
         env.update({ch["apiKeyEnv"]: "local-" + ch["apiKeyEnv"][4:].lower() for ch in channels})
+        relay.balance_auth = {"Bearer " + env[ch["apiKeyEnv"]] for ch in channels}
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
         thread.start()
         ui = TUI(tmp, env, case, relay)

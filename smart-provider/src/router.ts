@@ -112,7 +112,9 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
     void (async () => {
       if (!logical?.channels.length) throw new Error(`No channels configured for '${model.id}'`);
       const startedAt = now();
-      const ordered = [...logical.channels].sort(
+      const allowed = state.allowExpensive ? logical.channels : logical.channels.filter(c => c.tier !== "expensive");
+      if (!allowed.length) throw new Error("仅剩高价渠道，已由 /router 成本保护拦截");
+      const ordered = [...allowed].sort(
         (a, b) => Number(state.isSlow(model.id, a.id, startedAt)) - Number(state.isSlow(model.id, b.id, startedAt)),
       );
       let attempts: Map<string, string> | undefined;
@@ -262,7 +264,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
       }
 
       if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
-      const rows = state.snapshot(model.id, logical.channels, now());
+      const rows = state.snapshot(model.id, allowed, now());
       throw new Error(`无可用渠道：${rows.map(row => {
         const cause = attempts?.get(row.channel);
         if (row.state === "ready" && cause) return `${row.channel} ${cause}（未冷却）`;
@@ -281,7 +283,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 export const routedStream = createRoutedStream();
 
 function describeHealth(row: { state: string; cooldown: number; reason?: Failure["kind"] }): string {
-  if (row.state === "balance") return "余额不足，充值后运行 /router recover";
+  if (row.state === "balance") return "余额不足，充值后在 /router 选择渠道解锁";
   const reason = row.reason === "rate" ? "限流" : row.reason === "quota" ? "额度受限" : "冷却";
   if (row.cooldown > 0) return `${reason} ${Math.ceil(row.cooldown / 1000)}s 后可重试`;
   return row.state === "slow" ? "低速降级" : "就绪";
@@ -301,7 +303,7 @@ function usageInfo(state: RouterState, row: SessionUsage) {
   const amount = usd !== undefined ? `$${usd.toFixed(2)}` : balance ? "不限额" : "余额未知";
   return {
     blocked,
-    low: !blocked && usd !== undefined && usd < (row.lowBalanceUsd ?? 2),
+    low: !blocked && usd !== undefined && usd < (state.lowUsd ?? row.lowBalanceUsd ?? 2),
     amount: blocked ? "" : balance?.stale ? `${amount}（过期）` : amount,
     ttft: `${(row.lastTtftMs / 1000).toFixed(1)}s`,
     tps: row.lastTps === undefined ? "" : `${Math.round(row.lastTps)}t/s`,
