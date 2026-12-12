@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { promisify } from "node:util";
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -370,7 +373,10 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   const configPath = process.env[ENV_CONFIG] || DEFAULT_CONFIG;
   const capFile = resolve(dirname(configPath), ".context-cap");
   const baseConfig = loadChannelsConfig(configPath);
-  const initial = await resolveChannelsConfig(baseConfig, configPath);
+  const launcher = resolve(homedir(), ".omp/cap-context.py");
+  const managed = configPath === resolve(homedir(), ".omp/agent/extensions/smart-provider/channels.json")
+    && existsSync(launcher) && Object.keys(baseConfig.models).length > 0;
+  const initial = managed ? { config: baseConfig } : await resolveChannelsConfig(baseConfig, configPath);
   const channels: ChannelsConfig = {
     models: { ...initial.config.models },
     ...(baseConfig.providers ? { providers: baseConfig.providers } : {}),
@@ -430,8 +436,9 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   });
 
   const reload = async () => {
+    if (managed) await promisify(execFile)("python3", [launcher, "--refresh"], { timeout: 90000 });
     const base = loadChannelsConfig(configPath);
-    const { config, discovery } = await resolveChannelsConfig(base, configPath, { forceRefresh: true });
+    const { config, discovery } = managed ? { config: base, discovery: undefined } : await resolveChannelsConfig(base, configPath, { forceRefresh: true });
     if (!Object.keys(config.models).length) return "没有可用模型，保留原配置";
     channels.models = config.models;
     channels.providers = base.providers;

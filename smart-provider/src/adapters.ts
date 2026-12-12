@@ -188,7 +188,8 @@ export function openAttempt(
       sent = true;
       let response: Response;
       try {
-        response = await transport(input, init);
+        // Bun: avoid reusing an idle proxy socket for a non-idempotent generation POST.
+        response = await transport(input, { ...init, keepalive: false });
       } catch (error) {
         if (options.signal?.aborted) throw error;
         const status = httpErrorStatus(error);
