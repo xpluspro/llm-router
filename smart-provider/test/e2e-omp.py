@@ -53,7 +53,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         # The host also probes unrelated local service discovery endpoints.
-        if self.path != "/api/usage/token":
+        if self.path == "/api/usage/token":
+            self.send_response(301)
+            self.send_header("Location", "/api/usage/token/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path != "/api/usage/token/":
             self.send_error(404)
             return
         if (self.headers.get("Accept") != "application/json"

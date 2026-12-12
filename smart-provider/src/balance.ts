@@ -38,16 +38,24 @@ async function query(origin: string, source: Source, transport: typeof fetch): P
   const key = process.env[source.apiKeyEnv]?.trim();
   if (!key) return;
   const agent = Object.entries(source.headers ?? {}).find(([name]) => name.toLowerCase() === "user-agent")?.[1];
-  const response = await transport(`${origin}/api/usage/token`, {
+  const init: RequestInit = {
     method: "GET",
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(5_000),
     headers: {
       Authorization: `Bearer ${key}`,
       Accept: "application/json",
       "User-Agent": agent?.trim() || "omp-smart-provider/0.1",
     },
-  });
+  };
+  const url = `${origin}/api/usage/token`;
+  let response = await transport(url, init);
+  // Only accept the canonical trailing slash, never forward credentials elsewhere.
+  const location = response.headers.get("location");
+  if (response.status >= 300 && response.status < 400 && location && new URL(location, url).href === `${url}/`) {
+    await response.body?.cancel();
+    response = await transport(`${url}/`, init);
+  }
   if (!response.ok) {
     await response.body?.cancel();
     return;

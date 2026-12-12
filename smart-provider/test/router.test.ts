@@ -89,6 +89,40 @@ function harness(plan: Plan) {
   return { state, clock, calls, route, request, attempted, commits, cooldown };
 }
 
+test("only one cheap reconnect after 2s; abort cancels the wait", async () => {
+  for (const cancel of [false, true]) {
+    const h = harness(async function* () {
+      throw { preResponseTransportFailure: true, code: "ECONNREFUSED" };
+    });
+    const controller = new AbortController();
+    const result = h.request([primary, { ...backup, tier: "expensive" }], { signal: controller.signal }).result();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    h.clock.advance(1999);
+    assert.deepEqual(h.attempted(), ["primary", "backup"]);
+    if (cancel) controller.abort();
+    h.clock.advance(1);
+    const message = await result;
+    assert.deepEqual(h.attempted(), cancel ? ["primary", "backup"] : ["primary", "backup", "primary"]);
+    if (cancel) assert.equal(message.stopReason, "aborted");
+    else assert.match(message.errorMessage!, /ECONNREFUSED/);
+    assert.equal(h.clock.timers.size, 0);
+  }
+});
+
+test("ambiguous transport failure or expensive-only pool prevents reconnect", async () => {
+  for (const code of ["ECONNRESET", "ETIMEDOUT", "secret", "ENOTFOUND"]) {
+    const h = harness(async function* ({ channel }) {
+      throw { preResponseTransportFailure: true, code: channel === primary ? code : "ENOTFOUND" };
+    });
+    const channels = code === "ENOTFOUND" ? [{ ...backup, tier: "expensive" as const }] : [primary, backup];
+    const result = h.request(channels).result();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(h.clock.timers.size, 0);
+    assert.doesNotMatch((await result).errorMessage!, /secret/);
+    assert.deepEqual(h.attempted(), channels.map(c => c.id));
+  }
+});
+
 async function collect(events: AsyncIterable<AssistantMessageEvent>) {
   const result: AssistantMessageEvent[] = [];
   for await (const event of events) result.push(event);
@@ -287,7 +321,7 @@ test("HTTP 402 pauses the shared key across models until immediate recovery with
   });
   await expectBackup(h.request());
   assert.equal(h.state.isBalanceBlocked(primary.apiKeyEnv), true);
-  assert.match(formatStatus(model.id, config(), { compact: true, state: h.state }), /⛔ primary 余额不足.*backup/);
+  assert.match(formatStatus(model.id, config(), { compact: true, state: h.state }), /上次 backup.*暂停 primary 余额不足/);
   assert.equal(h.cooldown(), 0);
   funded = true;
   h.clock.advance(3_600_000);
@@ -340,29 +374,30 @@ test("TTFT starts at each attempt, excludes empty events and preserves last vali
   const footer = () => formatStatus(model.id, config(), { compact: true, state: h.state });
   assert.equal(footer(), "Router · 待出流");
   await h.request().result();
-  assert.equal(footer(), "backup (0.8s · 42t/s)");
+  assert.match(footer(), /^上次 backup .*0.8s · 42t\/s/);
   tokens = 29;
   await h.request().result();
-  assert.equal(footer(), "backup (0.8s · 42t/s)");
+  assert.match(footer(), /^上次 backup .*0.8s · 42t\/s/);
   assert.match(formatStatus(model.id, config(), { state: h.state }), /本会话实际使用\nbackup\s+logical\s+出流 2 次.*TTFT 0.8s.*TPS 42t\/s\n当前模型路由池.*历史 TPS/);
   h.state.clearSessionUsage();
   await h.request().result();
-  assert.equal(footer(), "backup (0.8s)");
+  assert.match(footer(), /^上次 backup .*\(0.8s\)$/);
   assert.match(formatStatus(model.id, config(), { state: h.state }), /42.0 tok\/s/);
 });
 
-test("shared dashboard distinguishes concurrent expensive output from history and folds older routes before warnings", () => {
+test("only live streams or the last completion appear; history remains in details", () => {
   const state = new RouterState();
-  const footer = (columns = 120) => formatStatus(model.id, config(), { state, compact: true, columns });
-  const exp = state.recordCommit("gpt-6.2-astra", { ...backup, id: "cctq-exp", tier: "expensive" }, 500);
-  for (const id of ["first", "second", "third", "latest"]) state.finishCommit(state.recordCommit("other", { ...primary, id }, 720));
-  assert.match(footer(), /⚠ 高价 astra@cctq-exp/);
+  const footer = () => formatStatus(model.id, config(), { state, compact: true, columns: 32 });
+  const exp = state.recordCommit("astra", { ...backup, id: "cctq-exp", tier: "expensive" }, 500);
+  const child = state.recordCommit("other", primary, 720);
+  assert.match(footer(), /^出流中 primary.*高价 cctq-exp/);
+  state.finishCommit(child);
+  assert.doesNotMatch(footer(), /primary/);
   state.finishCommit(exp);
-  assert.match(footer(), /⚠ 曾用 astra@cctq-exp/);
-  assert.match(footer(42), /^latest │ ⚠ 曾用 astra@cctq-exp │ \+3$/);
-  state.recordFailure("m", "blocked", 0, { kind: "balance" }, "BLOCKED_KEY");
-  assert.match(footer(24), /⛔ blocked 余额不足.*⚠ 曾用 astra@cctq-exp/);
-  state.clearBalanceBlock("BLOCKED_KEY");
+  assert.match(footer(), /^上次 高价 cctq-exp/);
+  state.finishCommit(state.recordCommit("other", primary, 700));
+  assert.doesNotMatch(footer(), /cctq-exp/);
+  assert.match(formatStatus(model.id, config(), { state }), /cctq-exp.*高价/);
   state.clearSessionUsage();
   assert.equal(footer(), "Router · 待出流");
 });
@@ -370,11 +405,11 @@ test("shared dashboard distinguishes concurrent expensive output from history an
 test("short model names only disambiguate shared channels and fall back to full names on collisions", () => {
   const state = new RouterState();
   const footer = () => formatStatus(model.id, config(), { compact: true, state });
-  state.finishCommit(state.recordCommit("gpt-6.2-astra", primary, 1200));
-  assert.equal(footer(), "primary (1.2s)");
-  state.finishCommit(state.recordCommit("gemini-4-neon", primary, 800));
-  assert.equal(footer(), "neon@primary (0.8s) │ astra@primary (1.2s)");
-  state.finishCommit(state.recordCommit("gpt-6.3-astra", primary, 900));
+  state.recordCommit("gpt-6.2-astra", primary, 1200);
+  assert.match(footer(), /^出流中 primary 余额未知/);
+  state.recordCommit("gemini-4-neon", primary, 800);
+  assert.match(footer(), /neon@primary.*astra@primary/);
+  state.recordCommit("gpt-6.3-astra", primary, 900);
   assert.match(footer(), /gpt-6.3-astra@primary.*gpt-6.2-astra@primary/);
 });
 
@@ -393,11 +428,11 @@ test("balance updates the dashboard without delaying output, warns below thresho
     state.subscribe(update.resolve);
     pending.resolve(Response.json({ data: { total_available: 600_000 } }));
     await update.promise;
-    assert.match(footer(), /^⚠ primary 低余额 \$1.20/);
+    assert.match(footer(), /^上次 primary 低余额 \$1.20/);
     assert.equal(state.isBalanceBlocked(channel.apiKeyEnv), false);
     state.clearSessionUsage();
     await route(model, context, {}, config([{ ...channel, lowBalanceUsd: 1.2 }]), "parent").result();
-    assert.match(footer(), /^primary \$1.20/);
+    assert.match(footer(), /^上次 primary \$1.20/);
   } finally {
     delete process.env.TEST_FOOTER_KEY;
   }

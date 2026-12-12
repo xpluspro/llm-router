@@ -66,7 +66,7 @@ Provide keys through the environment available to omp (or its private `.env`), n
 
 ## Routing a turn
 
-The first healthy channel in configuration order receives the request. Each eligible channel is attempted at most once per turn, with a single 120-second deadline for the first meaningful event (non-empty text, thinking, or tool call). The extension buffers startup events until that first meaningful event arrives. Once committed, the turn stays on that channel and is never replayed.
+Each eligible channel gets one attempt in priority order, with 120 seconds to produce meaningful output. Only if every attempt failed during DNS lookup or connection establishment, the router waits two seconds and retries the first attempted non-expensive channel once. Cancellation stops the wait. A reset, generic timeout, HTTP response or any committed output rules out this extra attempt.
 
 - **Empty streams (`no data`) and non-user disconnects (`client gone`):** If a stream ends without meaningful output, times out before first output, returns an upstream error, or drops while `options.signal?.aborted` is `false`, the channel enters a 60-second cooldown. If nothing was committed yet, the router silently advances to the next channel in the same turn; if output already started, the error is surfaced and the channel still cools down for subsequent turns.
 - **User cancellation (Esc):** When `options.signal?.aborted` is `true`, the router aborts the upstream request and exits immediately without cooling down the channel or trying backups.
@@ -76,17 +76,13 @@ The first healthy channel in configuration order receives the request. Each elig
 
 ## Session dashboard
 
-The footer starts at `Router · 待出流`. It shows only channels that actually emitted content, most recent first, plus balance pauses. Same-process subagents share the board. Clearing the session resets usage, not channel health, balance pauses or cached balances.
+`出流中` lists only streams with actual output, including concurrent subagents in the same process. When idle, `上次` identifies the last completed stream. See `/router status` for earlier channels and high-price history. Balance pauses are labeled separately. Missing balances show `余额未知`.
 
-```text
-4zapi $8.30 (0.8s · 42t/s) │ micu-cheap $7.84 (1.2s · 36t/s)
-```
-
-The first time is TTFT for the successful attempt, excluding earlier failovers. Speed is the latest valid sample for that model/channel in this session, measured from first output to completion (at least 30 tokens and 1 second). A shorter reply keeps the previous sample. Model names appear only for shared channels and high-price alerts. On narrow screens, speeds and older entries give way to alerts; `+N` counts hidden entries.
+The time is TTFT for the successful attempt. Speed is the last valid sample (at least 30 tokens and 1 second) for that channel and model. Narrow terminals drop speed and timing before balances.
 
 Both `providers[]` and `models.<model>.channels[]` accept these optional settings. Neither affects routing order:
 
-- `tier`: `standard` (default) or `expensive`. `⚠ 高价 astra@cctq-exp` marks an active or most recently used expensive route. After switching back, `⚠ 曾用 astra@cctq-exp` stays until session clear.
+- `tier`: `standard` (default) or `expensive`. Expensive routes show `高价`.
 - `lowBalanceUsd`: a positive number (default `2`). `⚠ 4zapi 低余额 $1.20` warns below that threshold without pausing requests. `⛔ 4zapi 余额不足` instead indicates a billing rejection during inference; top up and run `/router recover 4zapi`.
 
 Balances are **remaining credit**, not the cost of the turn. On first output and at turn end when due, omp queries `GET <origin>/api/usage/token` in the background using the channel's Bearer token and configured `User-Agent` (default `omp-smart-provider/0.1`). The result is shared for 60 seconds per origin and key variable. The smaller of token and valid user quota is shown at 500,000 units per USD; unlimited tokens show `不限额`. A failed or timed-out lookup (5 seconds) leaves the last known balance marked `过期`, or omits it if unknown. This lookup never pauses or cools a channel.

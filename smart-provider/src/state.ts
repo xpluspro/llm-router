@@ -70,7 +70,7 @@ export class RouterState {
     // Move to the tail even if concurrent commits share a millisecond.
     this.usage.delete(key);
     this.usage.set(key, row);
-    if (!previous) void this.balances.refresh(row, this.notify);
+    void this.balances.refresh(row, this.notify);
     this.notify();
     return row;
   }
@@ -78,6 +78,11 @@ export class RouterState {
   finishCommit(row: SessionUsage): void {
     // Keep the original handle: a completion after /clear belongs to the old board.
     row.inFlight--;
+    const key = `${row.modelId}\0${row.channelId}`;
+    if (this.usage.get(key) === row) {
+      this.usage.delete(key);
+      this.usage.set(key, row);
+    }
     this.notify();
   }
 

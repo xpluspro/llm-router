@@ -37,6 +37,21 @@ export function isPreResponseTransportFailure(error: unknown): boolean {
   return typeof error === "object" && error !== null && "preResponseTransportFailure" in error && error.preResponseTransportFailure === true;
 }
 
+const connectCodes = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ConnectionRefused", "UND_ERR_CONNECT_TIMEOUT"]);
+const diagnosticCodes = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ConnectionClosed", "SocketError", "UND_ERR_SOCKET"]);
+
+export function transportCode(error: unknown): string | undefined {
+  for (let depth = 0; depth < 6 && error && typeof error === "object"; depth++) {
+    const { code, cause } = error as Record<string, unknown>;
+    if (typeof code === "string" && (connectCodes.has(code) || diagnosticCodes.has(code))) return code;
+    error = cause;
+  }
+}
+
+export function failedToConnect(error: unknown): boolean {
+  return isPreResponseTransportFailure(error) && connectCodes.has(transportCode(error) ?? "");
+}
+
 // Custom fetch implementations may reject with an SDK HTTP error instead of returning a Response.
 function httpErrorStatus(error: unknown, depth = 0): number | undefined {
   if (!error || typeof error !== "object" || depth > 6) return;
@@ -182,7 +197,9 @@ export function openAttempt(
         } else {
           // SDKs may wrap this error, drop its cause, or report only an abort event.
           // Keep only the boundary fact, never a fetch message containing a key or URL.
-          rejection = Object.assign(new Error("Transport failed before HTTP response"), { preResponseTransportFailure: true });
+          rejection = Object.assign(new Error("Transport failed before HTTP response"), {
+            preResponseTransportFailure: true, code: transportCode(error),
+          });
           stop.abort(rejection);
         }
         throw rejection;
@@ -256,7 +273,7 @@ export function openAttempt(
         if (rejection && event.type === "error") {
           yield { type: "error", reason: "error", error: {
             ...event.error, stopReason: "error", errorStatus: rejection.status, errorId: rejection.status,
-            ...(isPreResponseTransportFailure(rejection) && { preResponseTransportFailure: true }),
+            ...(isPreResponseTransportFailure(rejection) && { preResponseTransportFailure: true, code: transportCode(rejection) }),
             errorMessage: rejection.message, errorClassificationMessage: rejection.message,
           } } as const;
           return;

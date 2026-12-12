@@ -5,6 +5,20 @@ import { RouterState } from "../src/state.js";
 
 const source = { baseUrl: "https://relay.example:8080/openai/v1", apiKeyEnv: "ROUTER_TEST_QUOTA" };
 
+test("only a same-origin canonical slash redirect can receive the balance token", async () => {
+  process.env[source.apiKeyEnv] = "test-only";
+  try {
+    for (const location of ["/api/usage/token/", "https://other.example/api/usage/token/"]) {
+      const cache = new BalanceCache({ fetch: async (url, init) => {
+        assert.equal(init?.redirect, "manual");
+        if (String(url).endsWith("token")) return new Response(null, { status: 301, headers: { location } });
+        return Response.json({ data: { total_available: 500_000 } });
+      } });
+      assert.deepEqual(await cache.refresh(source), location.startsWith("/") ? { kind: "usd", usd: 1 } : undefined);
+    }
+  } finally { delete process.env[source.apiKeyEnv]; }
+});
+
 test("balance uses the smaller valid quota, including zero; unlimited wins", () => {
   for (const [user, usd] of [[600_000, 1.2], [0, 0], [2_000_000, 2], [-1, 2], [NaN, 2], ["0", 2]] as const) {
     assert.deepEqual(parseBalance({ data: { total_available: 1_000_000, user_quota: { total_available: user } } }), { kind: "usd", usd });

@@ -7,7 +7,7 @@ import {
   type Model,
   type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { isPreResponseTransportFailure, openAttempt, type ChannelConfig } from "./adapters.js";
+import { failedToConnect, isPreResponseTransportFailure, openAttempt, transportCode, type ChannelConfig } from "./adapters.js";
 import type { ChannelsConfig } from "./index.js";
 import { classifyFailure, type Failure } from "./failure.js";
 import { getState, type RouterState, type SessionUsage } from "./state.js";
@@ -70,7 +70,8 @@ function attemptFault(
 ): AttemptFault {
   if (timedOut) return { label: "等待首个输出超时", failure: { kind: "other" }, cool: true };
   if (isPreResponseTransportFailure(error)) {
-    return { label: "连接失败（未收到 HTTP 响应）", failure: { kind: "other" }, cool: false };
+    const code = transportCode(error);
+    return { label: `连接失败（未收到 HTTP 响应）${code ? ` ${code}` : ""}`, failure: { kind: "other" }, cool: false };
   }
   const sdkStatus = error && typeof error === "object" && "errorStatus" in error ? error.errorStatus : undefined;
   if (typeof sdkStatus === "number" && sdkStatus >= 400 && sdkStatus <= 599) status = sdkStatus;
@@ -116,7 +117,24 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
       );
       let attempts: Map<string, string> | undefined;
 
-      for (const channel of ordered) {
+      let retry: ChannelConfig | undefined;
+      let connectOnly = true;
+      for (let index = 0; index <= ordered.length; index++) {
+        let channel = ordered[index];
+        if (!channel) {
+          if (!connectOnly || !retry || options.signal?.aborted) break;
+          channel = retry;
+          const signal = options.signal;
+          await new Promise<void>(resolve => {
+            const finish = () => {
+              clearTimer(timer);
+              signal?.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimer(finish, 2_000);
+            signal?.addEventListener("abort", finish, { once: true });
+          });
+        }
         if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
         if (state.isBalanceBlocked(channel.apiKeyEnv) || state.isCooling(model.id, channel.id, now())) continue;
 
@@ -145,6 +163,8 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 
         const recordFault = (error: unknown) => {
           const fault = attemptFault(error, responseHeaders, responseStatus, now(), timedOut);
+          if (timedOut || responseHeaders || responseStatus !== undefined || !failedToConnect(error)) connectOnly = false;
+          else if (channel.tier !== "expensive") retry ??= channel;
           (attempts ??= new Map()).set(channel.id, fault.label);
           if (fault.cool) state.recordFailure(model.id, channel.id, now(), fault.failure, channel.apiKeyEnv);
         };
@@ -268,7 +288,7 @@ function usageInfo(state: RouterState, row: SessionUsage) {
   const balance = state.balances.peek(row);
   const blocked = state.isBalanceBlocked(row.apiKeyEnv);
   const usd = balance?.value.kind === "usd" ? balance.value.usd : undefined;
-  const amount = usd !== undefined ? `$${usd.toFixed(2)}` : balance ? "不限额" : "";
+  const amount = usd !== undefined ? `$${usd.toFixed(2)}` : balance ? "不限额" : "余额未知";
   return {
     blocked,
     low: !blocked && usd !== undefined && usd < (row.lowBalanceUsd ?? 2),
@@ -285,72 +305,28 @@ function shortModel(id: string): string {
 // omp runs on Bun, which measures terminal cells (not UTF-16 code units).
 declare const Bun: { stringWidth(text: string): number };
 
-interface Segment {
-  label: string;
-  speed: string;
-  risk: boolean;
-  active: boolean;
-}
-
-function fitFooter(parts: Segment[], columns: number): string {
-  if (!parts.length) return "Router · 待出流";
-  const divider = " │ ";
-  let width = (parts.length - 1) * Bun.stringWidth(divider);
-  for (const part of parts) width += Bun.stringWidth(part.label) + Bun.stringWidth(part.speed);
-  for (const active of [false, true]) {
-    for (let i = parts.length - 1; i >= 0 && width > columns; i--) {
-      const part = parts[i]!;
-      if (part.active !== active) continue;
-      width -= Bun.stringWidth(part.speed);
-      part.speed = "";
-    }
-  }
-  let hidden = 0;
-  for (let i = parts.length - 1; i >= 0 && width > columns; i--) {
-    const part = parts[i]!;
-    if (part.risk || part.active) continue;
-    width -= Bun.stringWidth(part.label) + Bun.stringWidth(divider);
-    width += hidden === 0 ? Bun.stringWidth(`${divider}+1`) : String(hidden + 1).length - String(hidden).length;
-    hidden++;
-    parts.splice(i, 1);
-  }
-  // The budget is soft: never hide a billing alert just to fit the terminal.
-  const visible = parts.map(part => part.label + part.speed);
-  if (hidden) visible.push(`+${hidden}`);
-  return visible.join(divider);
-}
-
 function compactStatus(state: RouterState, usage: readonly SessionUsage[], columns: number): string {
-  const parts: Segment[] = [];
-  for (const id of state.blockedChannels()) {
-    parts.push({ label: `⛔ ${id} 余额不足`, speed: "", risk: true, active: false });
-  }
-  const names = new Map<string, Map<string, number>>();
-  for (const { channelId, modelId } of usage) {
-    let models = names.get(channelId);
-    if (!models) names.set(channelId, models = new Map());
-    const name = shortModel(modelId);
-    models.set(name, (models.get(name) ?? 0) + 1);
-  }
-  for (const row of usage) {
+  const live = usage.filter(row => row.inFlight > 0);
+  const rows = live.length ? live : usage.slice(0, 1);
+  const parts: string[] = [];
+  const speeds: string[] = [];
+  for (const row of rows) {
     const { blocked, low, amount, ttft, tps } = usageInfo(state, row);
-    const expensive = row.tier === "expensive";
-    if (blocked && !expensive) continue;
-    const active = row.inFlight > 0 || row === usage[0];
+    const shared = rows.some(other => other !== row && other.channelId === row.channelId);
     const short = shortModel(row.modelId);
-    const models = names.get(row.channelId)!;
-    const collision = models.get(short)! > 1;
-    const multi = collision || models.size > 1;
-    const id = multi || expensive ? `${collision ? row.modelId : short}@${row.channelId}` : row.channelId;
-    const prefix = expensive ? (active ? "⚠ 高价 " : "⚠ 曾用 ") : low ? "⚠ " : "";
-    parts.push({
-      label: `${prefix}${id}${low ? " 低余额" : ""}${amount ? ` ${amount}` : ""}`,
-      speed: ` (${ttft}${tps ? ` · ${tps}` : ""})`,
-      risk: expensive || low,
-      active,
-    });
+    const collision = shared && rows.some(other => other !== row && other.channelId === row.channelId && shortModel(other.modelId) === short);
+    const id = shared ? `${collision ? row.modelId : short}@${row.channelId}` : row.channelId;
+    const price = row.tier === "expensive" ? "高价 " : "";
+    parts.push(`${price}${id} ${blocked ? "余额不足" : low ? `低余额 ${amount}` : amount}`);
+    speeds.push(` (${ttft}${tps ? ` · ${tps}` : ""})`);
   }
-  return fitFooter(parts, columns);
+  for (const id of state.blockedChannels()) {
+    if (!rows.some(row => row.channelId === id)) parts.push(`暂停 ${id} 余额不足`);
+  }
+  if (!parts.length) return "Router · 待出流";
+  const prefix = live.length ? "出流中 " : rows.length ? "上次 " : "";
+  const full = prefix + parts.map((part, i) => part + (speeds[i] ?? "")).join(" │ ");
+  return Bun.stringWidth(full) <= columns ? full : prefix + parts.join(" │ ");
 }
 
 export function formatStatus(model: string, channels: ChannelsConfig, options: StatusOptions = {}): string {
