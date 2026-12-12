@@ -21,6 +21,8 @@ export interface SessionUsage extends Pick<ChannelConfig, "apiKeyEnv" | "baseUrl
   channelId: string;
   modelId: string;
   tier: NonNullable<ChannelConfig["tier"]>;
+  requests: number;
+  missing: number;
   commits: number;
   tokens: number;
   lastTtftMs: number;
@@ -61,18 +63,34 @@ export class RouterState {
     return Array.from(this.usage.values()).reverse();
   }
 
+  private rootId?: string;
+
+  attachRoot(id: string) {
+    if (this.rootId !== undefined && this.rootId !== id) this.clearSessionUsage();
+    this.rootId = id;
+  }
+
   clearSessionUsage(): void {
     this.usage.clear();
     this.notify();
   }
 
-  recordCommit(modelId: string, channel: ChannelConfig, ttftMs: number, now = Date.now()): SessionUsage {
+  recordRequest(modelId: string, channel: ChannelConfig, now = Date.now()): SessionUsage {
     const key = `${modelId}\0${channel.id}`;
     const previous = this.usage.get(key);
-    const row: SessionUsage = previous ?? { modelId, channelId: channel.id, commits: 0, tokens: 0, inFlight: 0,
+    const row: SessionUsage = previous ?? { modelId, channelId: channel.id, requests: 0, missing: 0, commits: 0, tokens: 0, inFlight: 0,
       apiKeyEnv: channel.apiKeyEnv, baseUrl: channel.baseUrl, tier: channel.tier ?? "standard",
       lowBalanceUsd: channel.lowBalanceUsd, headers: withoutCredentials(channel.headers),
-      lastTtftMs: ttftMs, lastUsedAt: now };
+      lastTtftMs: 0, lastUsedAt: now };
+    row.requests++;
+    this.usage.set(key, row);
+    this.notify();
+    return row;
+  }
+
+  recordCommit(modelId: string, channel: ChannelConfig, ttftMs: number, now = Date.now(), row = this.recordRequest(modelId, channel, now)): SessionUsage {
+    const key = `${modelId}\0${channel.id}`;
+    if (this.usage.get(key) !== row) { row.inFlight++; return row; }
     row.commits++;
     row.inFlight++;
     row.lastTtftMs = ttftMs;
@@ -83,6 +101,13 @@ export class RouterState {
     void this.balances.refresh(row, this.notify);
     this.notify();
     return row;
+  }
+
+  settle(row: SessionUsage, tokens: number | undefined, streamed: boolean) {
+    if (tokens === undefined) row.missing++;
+    else row.tokens += tokens;
+    if (streamed) this.finishCommit(row);
+    else this.notify();
   }
 
   finishCommit(row: SessionUsage): void {

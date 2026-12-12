@@ -175,6 +175,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           controller.abort(new Error("等待首个输出超时"));
         }, deadline ? Math.min(FIRST_CONTENT_TIMEOUT_MS, deadline - now()) : FIRST_CONTENT_TIMEOUT_MS);
 
+        let request: SessionUsage | undefined;
         let committed: SessionUsage | undefined;
         let finalUsage: AssistantMessage["usage"] | undefined;
         let firstContentAt = 0;
@@ -200,7 +201,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           iterator = open(channel, model, context, { ...options, signal: controller.signal }, (h, s) => {
             responseHeaders = h;
             responseStatus = s;
-          })[Symbol.asyncIterator]();
+          }, () => { request = state.recordRequest(model.id, channel, now()); })[Symbol.asyncIterator]();
 
           while (true) {
             const next = await Promise.race([iterator.next(), stopped]);
@@ -226,9 +227,9 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
               throw event.error;
             }
             if (event.type === "done") {
+              finalUsage = event.message.usage;
               if (!committed) throw new Error(`Channel '${channel.id}' returned no content`);
               clearTimer(timer);
-              finalUsage = event.message.usage;
               const finishedAt = now();
               state.recordSuccess(
                 model.id,
@@ -247,7 +248,7 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
             if (!committed && meaningful(event)) {
               firstContentAt = now();
               clearTimer(timer);
-              committed = state.recordCommit(model.id, channel, firstContentAt - attemptStartedAt, firstContentAt);
+              committed = state.recordCommit(model.id, channel, firstContentAt - attemptStartedAt, firstContentAt, request);
               onCommit?.(channel.id);
               for (const pending of buffered) output.push(pending);
               buffered.length = 0;
@@ -271,12 +272,12 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
           }
         } finally {
           clearTimer(timer);
-          if (committed) {
+          const row = request ?? committed;
+          if (row) {
             const usage = finalUsage ?? partial?.usage;
-            if (usage && !usage.tokensMissing) {
-              committed.tokens += usage.totalTokens || (usage.input + usage.output + usage.cacheRead + usage.cacheWrite);
-            }
-            state.finishCommit(committed);
+            const tokens = usage && !usage.tokensMissing ? usage.totalTokens ||
+              (usage.input + usage.output + usage.cacheRead + usage.cacheWrite) : undefined;
+            state.settle(row, tokens || undefined, Boolean(committed));
           }
           options.signal?.removeEventListener("abort", onAbort);
           controller.abort();
@@ -326,7 +327,7 @@ function usageInfo(state: RouterState, row: SessionUsage) {
     blocked,
     low: !blocked && usd !== undefined && usd < (state.lowUsd ?? row.lowBalanceUsd ?? 2),
     amount: blocked ? "" : balance?.stale ? `${amount}（过期）` : amount,
-    ttft: `${(row.lastTtftMs / 1000).toFixed(1)}s`,
+    ttft: !row.commits ? "—" : `${(row.lastTtftMs / 1000).toFixed(1)}s`,
     tps: row.lastTps === undefined ? "" : `${Math.round(row.lastTps)}t/s`,
   };
 }
@@ -349,6 +350,8 @@ function compactStatus(state: RouterState, usage: readonly SessionUsage[], colum
     }
     if (!group.inFlight && row.inFlight) group.lastTtftMs = row.lastTtftMs;
     group.inFlight += row.inFlight;
+    group.requests += row.requests;
+    group.missing += row.missing;
     group.commits += row.commits;
     group.tokens += row.tokens;
     group.lastTps ??= row.lastTps;
@@ -359,7 +362,7 @@ function compactStatus(state: RouterState, usage: readonly SessionUsage[], colum
     const active = row.inFlight > 0;
     const risk = row.tier === "expensive" || low || blocked;
     const balance = blocked ? "余额不足" : low ? `低余额 ${amount}` : amount;
-    const label = `${active ? "● " : ""}${row.tier === "expensive" ? "⚠ " : ""}${row.channelId} ${balance} ${row.commits}次/${tokenLabel(row.tokens)}`;
+    const label = `${active ? "● " : ""}${row.tier === "expensive" ? "⚠ " : ""}${row.channelId} ${balance} ${row.requests}次/${tokenLabel(row.tokens)}${row.missing ? "+?" : ""}`;
     return { label, active, risk, speed: ` ${ttft}${tps ? ` ${tps}` : ""}` };
   });
   parts.sort((a, b) => Number(b.active) - Number(a.active));
@@ -403,7 +406,7 @@ export function formatStatus(model: string, channels: ChannelsConfig, options: S
     const { blocked, low, amount, ttft, tps } = usageInfo(state, row);
     const price = row.tier === "expensive" ? "  ⚠ 高价" : "";
     const risk = blocked ? "⛔ 余额不足" : low ? `⚠ 低余额 ${amount}` : amount || "未知";
-    lines.push(`${row.channelId}  ${row.modelId}  出流 ${row.commits} 次  ·  ${row.tokens} tokens  ·  余额 ${risk}  ·  TTFT ${ttft}  ·  TPS ${tps || "无样本"}${price}`);
+    lines.push(`${row.channelId}  ${row.modelId}  出流 ${row.commits} 次  ·  ${row.tokens} tokens  ·  请求 ${row.requests} 次${row.missing ? ` · 缺用量 ${row.missing} 次` : ""}  ·  余额 ${risk}  ·  TTFT ${ttft}  ·  TPS ${tps || "无样本"}${price}`);
   }
   lines.push(`当前模型路由池 · ${model} · 历史 TPS`);
   const config = channels.models[model];

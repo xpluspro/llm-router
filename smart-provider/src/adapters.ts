@@ -151,6 +151,7 @@ export function openAttempt(
   context: Context,
   options: SimpleStreamOptions,
   onHeaders: HeadersReceived,
+  onRequest?: () => void,
 ): AsyncIterable<AssistantMessageEvent> {
   const api = protocolApi(channel);
   const apiKey = process.env[channel.apiKeyEnv];
@@ -186,6 +187,7 @@ export function openAttempt(
       if (sent && !rejection) rejectAttempt("other", rejectedStatus);
       if (rejection) throw rejection;
       sent = true;
+      onRequest?.();
       let response: Response;
       try {
         // Bun: avoid reusing an idle proxy socket for a non-idempotent generation POST.

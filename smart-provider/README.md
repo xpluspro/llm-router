@@ -75,10 +75,9 @@ Each eligible channel gets 120 seconds to produce meaningful output. After exhau
 
 ## Session dashboard
 
-The footer groups models and same-process agents by channel: `● micu-cheap $5.73 32次/186k 1.2s 36t/s`. A dot marks live output. Requests count at first meaningful output; token totals use reported usage including cache once, not estimates. `/clear` resets the counters. Narrow screens drop historical timings, then fold older entries into `+N`. The `/router` usage tab shows exact counts per model.
+The footer groups models and agents sharing the same JavaScript runtime by channel: `● micu-cheap $5.73 32次/186k 1.2s 36t/s`. A dot marks live output. Each generation fetch counts once, even on failover. `+?` means some requests lack usage; token totals use reported usage including cache once, not estimates. `/clear` resets the counters. Narrow screens drop historical timings, then fold older entries into `+N`. The `/router` usage tab shows exact counts per model.
 
 The time is TTFT for the successful attempt. Speed is the last valid sample (at least 30 tokens and 1 second) for that channel and model. Narrow terminals drop speed and timing before balances.
-
 Both `providers[]` and `models.<model>.channels[]` accept these optional settings. Neither affects routing order:
 
 - `tier`: `standard` (default) or `expensive`. Expensive routes retain `⚠` in the footer.

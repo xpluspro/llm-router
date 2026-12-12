@@ -425,18 +425,26 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
     const columns = process.stdout.columns || 120;
     ctx.ui.setStatus("router", active ? formatStatus(ctx.model!.id, channels, { compact: true, columns, color: !process.env.NO_COLOR }) : undefined);
   };
-  const unsubscribe = state.subscribe(() => {
-    if (current) refreshStatus(current);
-  });
-  pi.on("session_shutdown", () => unsubscribe());
-  pi.on("session_start", (_event, ctx) => refreshStatus(ctx));
-  pi.on("session_switch", (_event, ctx) => refreshStatus(ctx));
+  // Only the root UI subscribes. Children share counters, not render callbacks.
+  let unsubscribe: (() => void) | undefined;
+  const attach = (ctx: ExtensionContext) => {
+    if (ctx.agent.kind === "sub" || !ctx.hasUI) return;
+    current = ctx;
+    unsubscribe ??= state.subscribe(() => { if (current) refreshStatus(current); });
+    state.attachRoot(ctx.sessionManager.getSessionId());
+    refreshStatus(ctx);
+  };
+  pi.on("session_shutdown", () => { unsubscribe?.(); unsubscribe = undefined; current = undefined; });
+  pi.on("session_start", (_event, ctx) => attach(ctx));
+  pi.on("session_switch", (_event, ctx) => attach(ctx));
   pi.on("turn_end", (_event, ctx) => {
+    if (!current) return;
     refreshStatus(ctx);
     state.refreshBalances();
   });
-  pi.on("session_branch", (_event, ctx) => refreshStatus(ctx));
+  pi.on("session_branch", (_event, ctx) => attach(ctx));
   pi.on("session_clear", (_event, ctx) => {
+    if (ctx.agent.kind === "sub") return;
     current = ctx;
     state.clearSessionUsage();
   });
@@ -645,11 +653,11 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
                   const color = status === "就绪" ? (v: string) => theme.fg("success", v) : u?.inFlight ? accent : disabled.has(channel) ? dim : warning;
                   const amount = !b ? "—" : b.value.kind === "usd" ? `$${b.value.usd.toFixed(2)}` : "不限额";
                   const tier = channel.tier === "expensive" ? warning("高价") : muted("标准");
-                  const ttft = u ? `${(u.lastTtftMs / 1000).toFixed(1)}s` : "—";
+                  const ttft = u?.commits ? `${(u.lastTtftMs / 1000).toFixed(1)}s` : "—";
                   const tps = u?.lastTps?.toFixed(1) ?? "—";
-                  const metrics = wide ? muted(`      ${String(u?.commits ?? 0).padEnd(9)}${String(u?.tokens ?? 0).padEnd(11)}${ttft.padEnd(10)}${tps}`) : "";
+                  const metrics = wide ? muted(`      ${String(u?.requests ?? 0).padEnd(9)}${`${u?.tokens ?? 0}${u?.missing ? "+?" : ""}`.padEnd(11)}${ttft.padEnd(10)}${tps}`) : "";
                   if (index === cursor) {
-                    const detail = u ? `${u.commits} 次 · ${u.tokens} tokens · TTFT ${ttft} · TPS ${tps}` : "本会话未使用";
+                    const detail = u ? `请求 ${u.requests} 次 · 出流 ${u.commits} 次 · ${u.tokens} tokens · TTFT ${ttft} · TPS ${tps}` : "本会话未使用";
                     hint = `${channel.id} · ${compact ? "" : `${channel.api ?? channel.protocol} · ${channel.upstreamModel} · `}${b?.stale ? "余额缓存已过期" : !b ? "余额未知" : detail}`;
                   }
                   const id = channel.id.length > nameWidth ? channel.id.slice(0, nameWidth - 1) + "…" : channel.id.padEnd(nameWidth);
