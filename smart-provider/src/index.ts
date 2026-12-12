@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { formatStatus, recoverBalance, routedStream } from "./router.js";
+import { formatStatus, recoverBalance, createRoutedStream } from "./router.js";
 import { getState } from "./state.js";
 import type { ChannelConfig, ChannelProtocol } from "./adapters.js";
 export type { ChannelConfig } from "./adapters.js";
@@ -385,6 +385,13 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
 
   const state = getState();
   let current: ExtensionContext | undefined;
+  const routedStream = createRoutedStream({
+    waiting(elapsed) {
+      const seconds = Math.floor((elapsed ?? 0) / 1000);
+      const time = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+      current?.ui.setStatus("router-offline", elapsed === undefined ? undefined : `网络离线 · 等待恢复 ${time} · Esc 取消`);
+    },
+  });
 
   const defaults = new Map<string, ChannelConfig[]>();
   const disabled = new Set<ChannelConfig>();
@@ -433,6 +440,42 @@ export default async function smartProviderExtension(pi: ExtensionAPI): Promise<
   pi.on("session_clear", (_event, ctx) => {
     current = ctx;
     state.clearSessionUsage();
+  });
+
+  let resumed = 0;
+  let lastInterrupted: object | undefined;
+  const resetResume = () => { resumed = 0; lastInterrupted = undefined; };
+  pi.on("session_switch", resetResume);
+  pi.on("session_clear", resetResume);
+  pi.on("session_branch", resetResume);
+  pi.on("agent_end", async (event, ctx) => {
+    if (event.willContinue || event.awaitingAsyncWork) return;
+    const last = event.messages.at(-1);
+    if (last === lastInterrupted) return;
+    if (ctx.model?.provider !== PROVIDER || last?.role !== "assistant" || ctx.hasPendingMessages()) {
+      resetResume();
+      return;
+    }
+    // Caller cancellation is normalized to aborted by routedStream. Never replay its request.
+    const interrupted = last.stopReason === "length" || (last.stopReason === "error" &&
+      !last.errorStatus && !last.errorMessage?.startsWith("无可用渠道") &&
+      /ECONNRESET|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|socket (?:connection|closed)|connection (?:reset|closed|aborted)|client gone|premature close|unexpected (?:end|eof)|ended without a terminal event|stream (?:closed|ended|interrupted|disconnected)|network error|AbortError/i.test(last.errorMessage ?? ""));
+    if (!interrupted) {
+      resetResume();
+      return;
+    }
+    lastInterrupted = last;
+    if (resumed >= 3) {
+      ctx.ui.notify("连续 3 次自动续跑仍中断，已停止，请检查网络或输出限制", "warning");
+      resetResume();
+      return;
+    }
+    resumed++;
+    try {
+      await pi.sendUserMessage("continue — 上轮输出中断，请从未完成处继续。先核对已有结果，勿重复执行已完成的操作。", { deliverAs: "followUp" });
+    } catch {
+      ctx.ui.notify("自动续跑未能入队，请手动发送 continue", "warning");
+    }
   });
 
   const reload = async () => {

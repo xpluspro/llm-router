@@ -71,7 +71,7 @@ class Clock {
   }
 }
 
-function harness(plan: Plan) {
+function harness(plan: Plan, offline = () => false, waiting?: (ms?: number) => void) {
   const state = new RouterState();
   const clock = new Clock();
   const calls: Attempt[] = [];
@@ -80,7 +80,7 @@ function harness(plan: Plan) {
     calls.push(attempt);
     return plan(attempt);
   };
-  const route = createRoutedStream({ state, openAttempt: open, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const route = createRoutedStream({ state, offline, waiting, openAttempt: open, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   const commits: string[] = [];
   const request = (channels = [primary, backup], options: SimpleStreamOptions = {}) =>
     route(model, context, options, config(channels), "session", id => commits.push(id));
@@ -89,34 +89,101 @@ function harness(plan: Plan) {
   return { state, clock, calls, route, request, attempted, commits, cooldown };
 }
 
-test("only one cheap reconnect after 2s; abort cancels the wait", async () => {
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test("offline beyond 15 minutes sends nothing until recovery or Esc", async () => {
+  for (const cancel of [false, true]) {
+    let down = true;
+    const status: (number | undefined)[] = [];
+    const h = harness(successful, () => down, ms => status.push(ms));
+    const controller = new AbortController();
+    const result = h.request([primary, backup], { signal: controller.signal }).result();
+    h.clock.advance(1_800_000);
+    await tick();
+    assert.deepEqual(status, [0, 1_800_000]);
+    assert.deepEqual(h.attempted(), []);
+    if (cancel) controller.abort();
+    else { down = false; h.clock.advance(5000); }
+    assert.equal((await result).stopReason, cancel ? "aborted" : "stop");
+    assert.deepEqual(h.attempted(), cancel ? [] : ["primary"]);
+    assert.equal(status.at(-1), undefined);
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(h.cooldown(), 0);
+  }
+});
+
+test("interface disappears mid-request: pause before backup and restore primary", async () => {
+  let down = false;
+  let first = true;
+  const h = harness(async function* (attempt) {
+    if (first) {
+      first = false;
+      down = true;
+      throw { preResponseTransportFailure: true, code: "ENETUNREACH" };
+    }
+    yield* successful(attempt);
+  }, () => down);
+  const result = h.request().result();
+  await tick();
+  assert.deepEqual(h.attempted(), ["primary"]);
+  down = false;
+  h.clock.advance(5000);
+  assert.equal((await result).model, "primary");
+  assert.deepEqual(h.attempted(), ["primary", "primary"]);
+});
+
+test("outage rotates cheap channels after resets, skipping cooldowns and paid tiers", async () => {
+  let failures = 4;
+  const h = harness(async function* (attempt) {
+    if (failures-- > 0) throw { preResponseTransportFailure: true, code: "ECONNRESET" };
+    yield* successful(attempt);
+  });
+  const result = h.request([primary, backup, { ...backup, id: "paid", tier: "expensive" }]).result();
+  await tick();
+  h.clock.advance(1999);
+  assert.deepEqual(h.attempted(), ["primary", "backup", "paid"]);
+  h.clock.advance(1);
+  await tick();
+  h.clock.advance(4000);
+  assert.equal((await result).model, "backup");
+  assert.deepEqual(h.attempted(), ["primary", "backup", "paid", "primary", "backup"]);
+  assert.deepEqual(h.commits, ["backup"]);
+  assert.equal(h.clock.timers.size, 0);
+});
+
+test("persistent network failures stop on cancellation or recovery deadline", async () => {
   for (const cancel of [false, true]) {
     const h = harness(async function* () {
       throw { preResponseTransportFailure: true, code: "ECONNREFUSED" };
     });
     const controller = new AbortController();
-    const result = h.request([primary, { ...backup, tier: "expensive" }], { signal: controller.signal }).result();
-    await new Promise<void>(resolve => setImmediate(resolve));
-    h.clock.advance(1999);
-    assert.deepEqual(h.attempted(), ["primary", "backup"]);
+    const result = h.request([primary], { signal: controller.signal }).result();
+    await tick();
     if (cancel) controller.abort();
-    h.clock.advance(1);
-    const message = await result;
-    assert.deepEqual(h.attempted(), cancel ? ["primary", "backup"] : ["primary", "backup", "primary"]);
-    if (cancel) assert.equal(message.stopReason, "aborted");
-    else assert.match(message.errorMessage!, /ECONNREFUSED/);
+    for (let n = 0; n < 25 && h.clock.timers.size; n++) {
+      h.clock.advance(60_000);
+      await tick();
+    }
     assert.equal(h.clock.timers.size, 0);
+    const response = await result;
+    if (cancel) {
+      assert.equal(response.stopReason, "aborted");
+      assert.deepEqual(h.attempted(), ["primary"]);
+    } else {
+      assert.match(response.errorMessage!, /ECONNREFUSED/);
+      assert.ok(h.calls.length > 2 && h.clock.time <= 900_000);
+    }
   }
 });
 
-test("ambiguous transport failure or expensive-only pool prevents reconnect", async () => {
-  for (const code of ["ECONNRESET", "ETIMEDOUT", "secret", "ENOTFOUND"]) {
-    const h = harness(async function* ({ channel }) {
-      throw { preResponseTransportFailure: true, code: channel === primary ? code : "ENOTFOUND" };
+test("unknown failures and expensive-only pools do not reconnect", async () => {
+  for (const code of ["secret", "ENOTFOUND"]) {
+    const h = harness(async function* () {
+      throw { preResponseTransportFailure: true, code };
     });
-    const channels = code === "ENOTFOUND" ? [{ ...backup, tier: "expensive" as const }] : [primary, backup];
+    const channels = code === "ENOTFOUND" ? [{ ...backup, tier: "expensive" as const }] : [primary];
     const result = h.request(channels).result();
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await tick();
     assert.equal(h.clock.timers.size, 0);
     assert.doesNotMatch((await result).errorMessage!, /secret/);
     assert.deepEqual(h.attempted(), channels.map(c => c.id));

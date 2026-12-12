@@ -260,9 +260,7 @@ def cancel(ui, relay):
 def offline(ui, relay):
     relay.plan.extend(Reply(channel, "disconnect") for channel in ("primary", "middle", "backup"))
     relay.plan.append(Reply("primary", "ok", "ONLINE-AGAIN"))
-    ui.turn("Network unavailable", "未冷却")
-    ui.panel(r"(?s)1\s+primary\s+就绪.*?2\s+middle\s+就绪.*?3\s+backup\s+就绪")
-    ui.turn("Network restored", "ONLINE-AGAIN")
+    ui.turn("Network unavailable", "ONLINE-AGAIN")
 
 
 CASES = {f.__name__: f for f in (balance, limits, precommit, postcommit, cancel, offline)}

@@ -1,3 +1,4 @@
+import { networkInterfaces } from "node:os";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -47,7 +48,20 @@ function meaningful(event: AssistantMessageEvent): boolean {
   }
 }
 
+// Local evidence only: DNS and relay failures alone must never trigger an unlimited wait.
+function offline() {
+  try {
+    return !Object.entries(networkInterfaces()).some(([name, addresses]) =>
+      !/^(?:awdl|llw|utun|veth|docker|virbr|br-)/.test(name) && addresses?.some(a =>
+        !a.internal && (a.family === "IPv4" ? !a.address.startsWith("169.254.") : !/^fe[89ab]/i.test(a.address))));
+  } catch {
+    return false; // Unknown interface state: retain normal bounded failover.
+  }
+}
+
 export interface RouterRuntime {
+  offline: () => boolean;
+  waiting: (elapsedMs?: number) => void;
   openAttempt: typeof openAttempt;
   state: RouterState;
   now: () => number;
@@ -98,6 +112,20 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
   const setTimer = runtime.setTimer ?? setTimeout;
   const clearTimer = runtime.clearTimer ?? clearTimeout;
 
+  const disconnected = runtime.offline ?? offline;
+  function wait(ms: number, signal?: AbortSignal) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const finish = () => {
+      clearTimer(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimer(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
+    if (signal?.aborted) finish();
+    return promise;
+  }
+
   return function route(
     model: Model,
     context: Context,
@@ -119,23 +147,42 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
       );
       let attempts: Map<string, string> | undefined;
 
-      let retry: ChannelConfig | undefined;
-      let connectOnly = true;
-      for (let index = 0; index <= ordered.length; index++) {
+      // One recovery POST per backoff, never a second sweep of paid tiers.
+      const reconnect = new Set<ChannelConfig>();
+      const remoteOnly = ordered.every(c => !["localhost", "127.0.0.1", "[::1]"].includes(new URL(c.baseUrl).hostname));
+      let delay = 2_000;
+      let deadline = 0;
+      for (let index = 0; ; index++) {
+        if (remoteOnly && disconnected()) {
+          const since = now();
+          try {
+            do {
+              options.signal?.throwIfAborted();
+              runtime.waiting?.(now() - since);
+              await wait(5_000, options.signal);
+              options.signal?.throwIfAborted();
+            } while (disconnected());
+          } finally {
+            runtime.waiting?.();
+          }
+          if (deadline) deadline += now() - since;
+          index = 0;
+          reconnect.clear();
+        }
         let channel = ordered[index];
         if (!channel) {
-          if (!connectOnly || !retry || options.signal?.aborted) break;
-          channel = retry;
-          const signal = options.signal;
-          await new Promise<void>(resolve => {
-            const finish = () => {
-              clearTimer(timer);
-              signal?.removeEventListener("abort", finish);
-              resolve();
-            };
-            const timer = setTimer(finish, 2_000);
-            signal?.addEventListener("abort", finish, { once: true });
-          });
+          if (!reconnect.size || options.signal?.aborted) break;
+          if (!deadline) deadline = now() + 15 * 60_000;
+          if (now() + delay > deadline) break;
+          channel = reconnect.values().next().value!;
+          reconnect.delete(channel);
+          await wait(delay, options.signal);
+          delay = Math.min(delay * 2, 60_000);
+          if (remoteOnly && disconnected()) {
+            reconnect.add(channel);
+            continue;
+          }
+          if (now() > deadline) break;
         }
         if (options.signal?.aborted) throw options.signal.reason ?? new Error("Request aborted");
         if (state.isBalanceBlocked(channel.apiKeyEnv) || state.isCooling(model.id, channel.id, now())) continue;
@@ -166,10 +213,11 @@ export function createRoutedStream(runtime: Partial<RouterRuntime> = {}) {
 
         const recordFault = (error: unknown) => {
           const fault = attemptFault(error, responseHeaders, responseStatus, now(), timedOut);
-          if (timedOut || responseHeaders || responseStatus !== undefined || !failedToConnect(error)) connectOnly = false;
-          else if (channel.tier !== "expensive") retry ??= channel;
+          if (!committed && !timedOut && !responseHeaders && responseStatus === undefined &&
+              channel.tier !== "expensive" && isPreResponseTransportFailure(error) &&
+              (failedToConnect(error) || transportCode(error))) reconnect.add(channel);
           (attempts ??= new Map()).set(channel.id, fault.label);
-          if (fault.cool) state.recordFailure(model.id, channel.id, now(), fault.failure, channel.apiKeyEnv);
+          if (fault.cool && !(remoteOnly && fault.failure.kind === "other" && disconnected())) state.recordFailure(model.id, channel.id, now(), fault.failure, channel.apiKeyEnv);
         };
 
         try {

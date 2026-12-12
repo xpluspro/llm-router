@@ -37,7 +37,7 @@ export function isPreResponseTransportFailure(error: unknown): boolean {
   return typeof error === "object" && error !== null && "preResponseTransportFailure" in error && error.preResponseTransportFailure === true;
 }
 
-const connectCodes = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ConnectionRefused", "UND_ERR_CONNECT_TIMEOUT"]);
+const connectCodes = new Set(["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ConnectionRefused", "UND_ERR_CONNECT_TIMEOUT"]);
 const diagnosticCodes = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ConnectionClosed", "SocketError", "UND_ERR_SOCKET"]);
 
 export function transportCode(error: unknown): string | undefined {

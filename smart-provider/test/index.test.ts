@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseChannelsConfig } from "../src/index.js";
+import smartProviderExtension, { parseChannelsConfig } from "../src/index.js";
 
 const valid: {
   models: Record<string, {
@@ -135,4 +135,32 @@ test("validates provider-based auto-discovery configuration", () => {
       { id: "bad-regex", protocol: "openai", baseUrl: "https://a.example/v1", apiKeyEnv: "KEY_A", include: ["[unclosed"] },
     ],
   }), /invalid regex/);
+});
+
+
+test("interrupted router turns continue once, respecting cancellation, pending input and limits", async () => {
+  let end!: (event: object, ctx: object) => Promise<void>;
+  const sent: string[] = [];
+  await smartProviderExtension({
+    registerProvider() {}, registerCommand() {},
+    on(name: string, handler: typeof end) { if (name === "agent_end") end = handler; },
+    async sendUserMessage(text: string, opts: {deliverAs: string}) {
+      assert.equal(opts.deliverAs, "followUp");
+      sent.push(text);
+    },
+  } as unknown as Parameters<typeof smartProviderExtension>[0]);
+  const ctx = { model: {provider: "router"}, hasPendingMessages: () => false, ui: {notify() {}} };
+  const cut = {role: "assistant", stopReason: "error", content: [{type: "text", text: "partial"}], errorMessage: "ECONNRESET"};
+  const event = { messages: [cut] };
+  await end({ messages: [{...cut, stopReason: "aborted"}] }, ctx);
+  await end({ ...event, willContinue: true }, ctx);
+  await end(event, {...ctx, hasPendingMessages: () => true});
+  await end({ messages: [{...cut, errorStatus: 401}] }, ctx);
+  assert.equal(sent.length, 0);
+  await end(event, ctx);
+  await end(event, ctx);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /^continue/);
+  for (let n = 0; n < 3; n++) await end({messages: [{...cut, stopReason: "length"}]}, ctx);
+  assert.equal(sent.length, 3);
 });
